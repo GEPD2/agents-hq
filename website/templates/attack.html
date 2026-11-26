@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}MITRE ATT&amp;CK{% endblock %}
+{% block nav_attack %}active{% endblock %}
+{% block breadcrumb %}MITRE ATT&amp;CK{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div class="page-title">MITRE ATT&amp;CK</div>
+  <div class="page-sub" id="att-sub">Techniques mapped from Dark Web Monitor findings, by tactic (offline index)</div>
+</div>
+
+<div class="card mb-3">
+  <div class="card-header" style="gap:8px">
+    <select id="att-days" class="input-sm" data-act="loadAttack" data-on="change">
+      <option value="7">7 days</option><option value="30">30 days</option>
+      <option value="90" selected>90 days</option><option value="365">1 year</option>
+    </select>
+    <span class="text-muted" style="font-size:11px">high = documented technique of a matched ATT&amp;CK group/software, low = keyword rule or LLM</span>
+  </div>
+</div>
+
+<div id="att-matrix" class="att-matrix">
+  <div class="empty"><span class="spinner"></span></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/attack.js"></script>
+{% endblock %}

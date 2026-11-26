@@ -1,0 +1,53 @@
+# Python
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/venv/
+**/.venv/
+**/*.egg-info/
+
+# Secrets - never bake into image; mount via docker-compose volumes
+**/.env
+
+# Ghidra project files - large, ephemeral, bind-mounted at runtime
+**/ghidra_projects/
+
+# Reports - bind-mounted at runtime
+reports/
+
+# YARA output - bind-mounted at runtime
+yara/
+
+# Dev / build artifacts
+*.deb
+*.docx
+*.sqlite
+**/.DS_Store
+
+# Git
+.git/
+.gitignore
+
+# More secrets and runtime state that must never be baked into the image
+**/.credentials
+**/.sudo_pass
+**/password.txt
+**/*.key
+**/*.secret
+runtime/
+
+# Claude / planning material
+lab/
+.claude/
+.claude-lab/
+CLAUDE.md
+**/PLAN*.md
+UPDATES.md
+WEBSITE_PLAN.md
+
+# Not needed in the agent image (has its own build context)
+website/
+.pytest_cache/
+**/.pytest_cache/
+data/attack/enterprise-attack.json

@@ -1,0 +1,7 @@
+# Agent-10 Tor client. SOCKS on loopback only: the tor container uses
+# network_mode: host, so a 0.0.0.0 bind would be an open proxy on the LAN.
+SocksPort 127.0.0.1:9050
+SocksPolicy accept 127.0.0.1
+SocksPolicy reject *
+ClientOnly 1
+ExitRelay 0

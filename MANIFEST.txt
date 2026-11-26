@@ -1,0 +1,81 @@
+AGENTS-HQ MANIFEST
+Updated: 2026-11-26 (security hardening, Agent-10 evidence, ATT&CK mapping, event log)
+
+Verify any file:  sha256sum <file>   (Windows: Get-FileHash -Algorithm SHA256 <file>)
+Values below come from the lab run of 2026-11-26 (lab/result-001.md), each re-read inside the image or file.
+
+
+1. Front-end libraries (vendored, website/static/vendor/, served from 'self')
+
+  Chart.js 4.4.0          chart.umd.min.js    0e2326c6868072bec1592760c6729043caeea2960a2b46cee6a2192aac6abff0
+  Cytoscape.js 3.28.1     cytoscape.min.js    92d752b48ea949720675865197fd2a0001c95bc5888545e990af60321712d4c6
+  marked 12.0.0           marked.min.js       eb1f6b19880bc80a5fe34c6a61885173b60edda455ba7a33c98714db17d39f99
+  Prism 1.29.0            prism.min.js        91d3219663689acd9dc71314d1481e51a9a9bc5c25393827a2de841e9790ac28
+  DOMPurify 3.5.0         purify.min.js       f69a46022ab1f53e969c8ebbca98172c8995785a9b3be72ea4a12d25b1a1bf67
+                          from https://registry.npmjs.org/dompurify/-/dompurify-3.5.0.tgz (package/dist/purify.min.js),
+                          tarball sha512 matches npm dist.integrity
+
+  JetBrains Mono (OFL), website/static/fonts/
+    latin-400  7c53386f55c866c1b4c9309c4bcf74eda10896aab3a1780b0af5cc4976e27a27
+    latin-500  4765dee1c0be507cde85c3de952bb24707b798f0e4002c360b9434d66c8bbc3c
+    latin-600  1cd6778760d101a5c522f5d1de6fe17efa9e66950bcd5fce274ae3b4f494f923
+    latin-700  ed8b8f71b22bf3b6e1ec1cf9b24dd999785aae33d6256950c1f86c97e423b6ef
+  world.geojson (Natural Earth, simplified)  bffe65c6da5135a05ceb005b65132bff0b356973b0aa656d5a11e21eca65227e
+
+
+2. Data
+
+  MITRE ATT&CK Enterprise STIX bundle    data/attack/enterprise-attack.json (not committed)
+    ATT&CK 20.1 (2026-11-05), 55,277,605 bytes
+    URL https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack-20.1.json
+    SHA-256 539a843a7b53ed9749740b2123dddae3726b1a4831841c32aca740b011b910b5 (= ATTACK_SHA256 in setup_stack.py)
+  attack-index.json (derived by tools/build_attack_index.py, committed)  SHA-256 55bf2792891f542286cc257dc8d5f27b4ebc29729529834dea0e34ced1603218
+    15 tactics, 706 techniques, 1016 actors (174 groups + 842 software)
+  IP-to-country (ip-location-db, CC0), fetched at setup into website/data/, not committed
+
+
+3. FreeTSA certificates (agent_10_darkweb/tsa/, public, committed)
+
+  cacert.pem   https://freetsa.org/files/cacert.pem   SHA-256 2151b61137ffa86bf664691ba67e7da0b19f98c758e3d228d5d8ebf27e044438  (Root CA, notAfter 2041-03-07)
+  tsa.crt      https://freetsa.org/files/tsa.crt      SHA-256 8bfb0305bb64e2571ca507552ef3245cb1c2fee8728e0ff8689225081ea13467  (TSA, notAfter 2040-02-02)
+
+
+4. Container images (pin by digest, version read from inside the image)
+
+  n8nio/n8n                 2.49.7    sha256:17a3e5a8c5e2a7440cc757f5392d57b50eefdfd46eac4532a7dea9bf2735d9ae
+  osminogin/tor-simple      Tor 0.4.9.17  sha256:46111caf16b334e556d90d504352adecba78408b68c88c2a3045e475ce857b34
+  nginx:alpine              1.31.10   sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+  mysql:8.4                 8.4.13    sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+  python:3.12-slim          3.12.16   sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b  (agent and website base)
+  Pinned by digest in docker-compose.yml and both Dockerfiles since 2026-11-26.
+
+
+5. Python packages
+
+  Agents:  requests>=2.32.4,<3 (CVE-2024-47081; locked at 2.34.2), pefile==2023.2.7, pymysql==1.2.4
+           requirements.lock (pip-compile --generate-hashes) SHA-256 a1fc5ebcf89a259f57ae0ba3c37ea175ef21fbc8acf0cc90d167bd441294c6d2  (requests 2.34.2)
+  Website: fastapi 0.165.0, starlette 1.10.0 (>=1.3.1: 7 GHSAs in 0.46.2), uvicorn 0.54.0, jinja2 3.1.6,
+           python-multipart 0.0.34, pymysql 1.2.4;
+           website/requirements.lock SHA-256 54bd39f2a12c38f93cca1c205e9a0f23fcb0436a9ba5bb42fb69cede21293f66
+  Tests:   pytest>=8, httpx>=0.27
+
+
+6. External services contacted by design
+
+  FreeTSA (https://freetsa.org/tsr): Agent-10, one RFC 3161 request per run. Sends only the
+    SHA-256 of manifest.json. Reason: independent proof of when a capture existed.
+  Agent collectors (OSINT, CTI feeds, ransomware.live, HIBP, Tor): see README / PRIVACY.md.
+  The control panel itself makes no external requests (CSP 'self').
+
+
+7. Browser / OS APIs used by the panel
+
+  localStorage (theme, sidebar state), navigator.clipboard (user-initiated copy of IOCs),
+  EventSource (log streaming from the same origin). No eval, no inline scripts, no iframes.
+
+
+8. Version history
+
+  2026-11-26  first manifest. Webhook token gate, report path confinement, Agent-02 allowlist,
+              DOMPurify + script-src 'self', no Docker socket, JSON operator config, Agent-10
+              evidence (SHA-256, RFC 3161, custody chain), ATT&CK mapping, shared event log.

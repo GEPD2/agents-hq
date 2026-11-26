@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Timeline{% endblock %}
+{% block nav_timeline %}active{% endblock %}
+{% block breadcrumb %}Timeline{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div class="page-title">Threat Activity Timeline</div>
+  <div class="page-sub">All agent reports chronologically - click any dot to open the report</div>
+</div>
+
+<div class="card">
+  <div class="card-header" style="flex-wrap:wrap;gap:8px">
+    <span class="card-title">Activity Timeline</span>
+    <div style="display:flex;gap:4px">
+      <button class="btn btn-outline btn-sm tl-zoom-btn" data-act="setZoom" data-arg='["day","$this"]'>Day</button>
+      <button class="btn btn-outline btn-sm tl-zoom-btn" data-act="setZoom" data-arg='["week","$this"]'>Week</button>
+      <button class="btn btn-outline btn-sm tl-zoom-btn" data-act="setZoom" data-arg='["month","$this"]'>Month</button>
+      <button class="btn btn-outline btn-sm tl-zoom-btn active" data-act="setZoom" data-arg='["all","$this"]'>All</button>
+    </div>
+  </div>
+  <div id="tl-legend" style="display:flex;gap:16px;padding:0 0 14px 0;flex-wrap:wrap;font-size:11px;color:var(--muted)"></div>
+  <div id="tl-main" style="width:100%;min-height:120px">
+    <div class="empty"><span class="spinner"></span></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/timeline.js"></script>
+<script src="/static/js/timeline-page.js"></script>
+{% endblock %}

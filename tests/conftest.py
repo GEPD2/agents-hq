@@ -1,0 +1,24 @@
+"""Unit tests for the shared agent modules (tools/) and Agent-10 evidence.
+Offline: no network, no MySQL, no Docker. Run from the repo root: pytest tests/"""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "agent_10_darkweb"))
+
+import pytest  # noqa: E402
+
+import event_log  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_event_log(tmp_path, monkeypatch):
+    """Never write to the real reports/events or reports/logs: every module that logs
+    (webhook_guard, Agent-02, Agent-10) goes through these event_log globals."""
+    monkeypatch.setattr(event_log, "REPORTS_DIR", tmp_path)
+    monkeypatch.setattr(event_log, "EVENTS_DIR", tmp_path / "events")
+    monkeypatch.setattr(event_log, "EVENTS_FILE", tmp_path / "events" / "events.jsonl")
+    monkeypatch.setattr(event_log, "LOGS_DIR", tmp_path / "logs")
+    yield

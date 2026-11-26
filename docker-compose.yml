@@ -1,0 +1,371 @@
+# AGENTS-HQ - Full Stack
+# Infrastructure : n8n | MySQL | Tor | website TLS proxy
+# Agents : 01 04 05 06 07 08 09 10 (webhook servers)
+# Notes :
+# - Agent-02 has no webhook mode; triggered by Agent-04 or n8n exec node
+# - Agent-03 is not a process; it is the MySQL knowledge base (tools/rag_mysql.py)
+# - All agent containers use network_mode: host so they reach
+# Ollama (localhost:11434) and MySQL (localhost:3306) directly
+# - Agents bind their webhook ports (8763-8770) on 127.0.0.1 and require
+# the X-AHQ-Token header (AGENT_WEBHOOK_TOKEN in the root .env)
+
+
+# Shared agent base (YAML anchor)
+# Shared log rotation (10 MB × 5 files per container)
+x-logging: &logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+
+x-agent-base: &agent-base
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: agents-hq:latest
+  restart: unless-stopped
+  network_mode: host
+  logging: *logging
+  environment: &agent-env
+    REPORTS_DIR: /agents-hq/reports
+    AGENT_WEBHOOK_TOKEN: ${AGENT_WEBHOOK_TOKEN:-}
+    AGENT_MODEL: ${AGENT_MODEL:-qwen2.5:14b}
+    MYSQL_HOST: localhost
+    MYSQL_PORT: "3306"
+    MYSQL_DATABASE: ${MYSQL_DATABASE:-agents_hq}
+    MYSQL_USER: ${MYSQL_USER:-agents}
+    MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in the root .env}
+  volumes:
+    - ./reports:/agents-hq/reports
+    - ./tools:/agents-hq/tools:ro
+    - ./data:/agents-hq/data:ro
+    - ./runtime/config:/agents-hq/runtime/config:ro
+    # Mount the shared .env so all agents pick up API keys.
+    # Create this file first: cp .env.example agent_01_osint/.env
+    - ./agent_01_osint/.env:/agents-hq/agent_01_osint/.env:ro
+  depends_on:
+    - mysql
+
+
+services:
+
+  # INFRASTRUCTURE
+
+  # n8n - Visual Workflow Orchestrator
+  # UI: http://127.0.0.1:5678
+  # Host network so cron workflows reach the agent webhooks on 127.0.0.1:8763-8770,
+  # Ollama on 127.0.0.1:11434 and MySQL on 127.0.0.1:3306. N8N_LISTEN_ADDRESS keeps
+  # the UI on loopback (host networking has no port mapping to restrict it).
+  n8n:
+    image: n8nio/n8n:2.49.7@sha256:17a3e5a8c5e2a7440cc757f5392d57b50eefdfd46eac4532a7dea9bf2735d9ae
+    container_name: agents-n8n
+    restart: unless-stopped
+    logging: *logging
+    network_mode: host
+    environment:
+      - N8N_LISTEN_ADDRESS=127.0.0.1
+      - N8N_HOST=127.0.0.1
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://127.0.0.1:5678
+      - GENERIC_TIMEZONE=Europe/Athens
+      - TZ=Europe/Athens
+      # Per-install key from the gitignored root .env (written by setup_stack.py start).
+      # Never hard-code a key here: a committed key is shared by every clone.
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:-}
+      - N8N_SECURE_COOKIE=false
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_SENTRY_DSN=
+      - N8N_VERSION_NOTIFICATIONS_ENABLED=false
+      - N8N_TEMPLATES_ENABLED=false
+      - N8N_PERSONALIZATION_ENABLED=false
+      - EXTERNAL_FRONTEND_HOOKS_URLS=
+      - N8N_METRICS=false
+      - DB_TYPE=sqlite
+      - DB_SQLITE_DATABASE=/home/node/.n8n/database.sqlite
+      - EXECUTIONS_MODE=regular
+      - EXECUTIONS_DATA_SAVE_ON_ERROR=all
+      - EXECUTIONS_DATA_SAVE_ON_SUCCESS=all
+      - EXECUTIONS_DATA_SAVE_ON_PROGRESS=true
+      - EXECUTIONS_DATA_MAX_AGE=336
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n_workflows:/home/node/.n8n/workflows_backup
+    depends_on:
+      - mysql
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5678/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+
+  # MySQL - Document & Knowledge Base storage
+  # Connection: 127.0.0.1:3306, credentials from the root .env (required)
+  mysql:
+    image: mysql:8.4.13@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+    container_name: agents-mysql
+    restart: unless-stopped
+    logging: *logging
+    ports:
+      - "127.0.0.1:3306:3306"
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in the root .env}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-agents_hq}
+      - MYSQL_USER=${MYSQL_USER:-agents}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?set MYSQL_PASSWORD in the root .env}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      # ping reports liveness without a password, so no credential sits in argv
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+
+  # Tor daemon - used by Agent-10 Dark Web Monitor (opt-in)
+  # network_mode: host, so runtime/torrc pins SOCKS to 127.0.0.1:9050 (no LAN exposure)
+  tor:
+    image: osminogin/tor-simple@sha256:46111caf16b334e556d90d504352adecba78408b68c88c2a3045e475ce857b34  # digest only: the image has no version tags
+    container_name: agents-tor
+    restart: unless-stopped
+    logging: *logging
+    network_mode: host
+    volumes:
+      - ./runtime/torrc:/etc/tor/torrc:ro
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "9050"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+
+  # AGENTS - webhook servers
+  # All use network_mode: host:
+  # - Connect to Ollama at localhost:11434 (host process)
+  # - Connect to MySQL at localhost:3306 (Docker, loopback-bound)
+  # - Bind their own webhook port on 127.0.0.1
+  # Trigger via n8n HTTP Request node (Header Auth credential X-AHQ-Token) or:
+  # curl -X POST http://127.0.0.1:<port>/webhook/agent<NN> \
+  # -H 'Content-Type: application/json' -H "X-AHQ-Token: $AGENT_WEBHOOK_TOKEN" -d '{}'
+
+  # Agent-01 - OSINT Collector (port 8765)
+  agent-01:
+    <<: *agent-base
+    container_name: agents-agent01
+    command: >
+      python3 /agents-hq/agent_01_osint/agent_01_osint_v3.py --n8n-server
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8765/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+
+  # Agent-04 - Master Orchestrator (port 8764)
+  agent-04:
+    <<: *agent-base
+    container_name: agents-agent04
+    command: >
+      python3 /agents-hq/agent_04_orchestrator/agent_04_orchestrator.py --n8n-server
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8764/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+
+  # Agent-05 - Red Team (port 8763)
+  agent-05:
+    <<: *agent-base
+    container_name: agents-agent05
+    command: >
+      python3 /agents-hq/agent_05_redteam/agent_05_redteam.py --n8n-server
+    # NET_RAW + NET_ADMIN allow raw socket operations for active red team probes
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8763/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+
+  # Agent-06 - Ghidra RE (port 8766)
+  # Ghidra: set GHIDRA_PATH in your shell or .env to the install directory.
+  # The agent auto-detects /opt/ghidra; mount your Ghidra there.
+  # Example: GHIDRA_PATH=/opt/ghidra docker compose up agent-06
+  agent-06:
+    <<: *agent-base
+    container_name: agents-agent06
+    command: >
+      python3 /agents-hq/agent_06_ghidra/agent_06_ghidra.py --n8n-server
+    volumes:
+      - ./reports:/agents-hq/reports
+      - ./tools:/agents-hq/tools:ro
+      - ./yara:/agents-hq/yara
+      - ./agent_06_ghidra/ghidra_projects:/agents-hq/agent_06_ghidra/ghidra_projects
+      - ./agent_01_osint/.env:/agents-hq/agent_01_osint/.env:ro
+      # Mount your Ghidra installation at /opt/ghidra (agent auto-detects this path)
+      - ${GHIDRA_PATH:-/opt/ghidra}:/opt/ghidra:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8766/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+
+  # Agent-07 - Crypto Analysis (port 8767)
+  # GPU hashcat: uncomment the deploy block below and ensure the
+  # NVIDIA Container Toolkit is installed (nvidia-ctk runtime configure --runtime=docker)
+  agent-07:
+    <<: *agent-base
+    container_name: agents-agent07
+    command: >
+      python3 /agents-hq/agent_07_crypto/agent_07_crypto.py --n8n-server
+    volumes:
+      - ./reports:/agents-hq/reports
+      - ./tools:/agents-hq/tools:ro
+      - ./agent_01_osint/.env:/agents-hq/agent_01_osint/.env:ro
+      # Mount system wordlists so hashcat/john can use rockyou.txt etc.
+      - /usr/share/wordlists:/usr/share/wordlists:ro
+    # GPU passthrough (NVIDIA) - uncomment to enable
+    # deploy:
+    # resources:
+    # reservations:
+    # devices:
+    # - driver: nvidia
+    # count: 1
+    # capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8767/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+
+  # Agent-08 - News Intel (port 8768)
+  # n8n cron: every 6h → POST http://localhost:8768/webhook/agent08
+  agent-08:
+    <<: *agent-base
+    container_name: agents-agent08
+    command: >
+      python3 /agents-hq/agent_08_news_intel/agent_08_news_intel.py --n8n-server
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8768/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+
+  # Agent-09 - Market Intel (port 8769)
+  # n8n cron: daily at 13:30 UTC → POST http://localhost:8769/webhook/agent09
+  agent-09:
+    <<: *agent-base
+    container_name: agents-agent09
+    command: >
+      python3 /agents-hq/agent_09_market_intel/agent_09_market_intel.py --n8n-server
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8769/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+
+  # Agent-10 - Dark Web Monitor (port 8770)
+  # n8n cron: every 12h → POST http://localhost:8770/webhook/agent10
+  # Tor mode: POST {"tor": true} - requires the tor service to be running
+  agent-10:
+    <<: *agent-base
+    container_name: agents-agent10
+    command: >
+      python3 /agents-hq/agent_10_darkweb/agent_10_darkweb.py --n8n-server
+    depends_on:
+      - mysql
+      - tor
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8770/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+
+  # Website - AGENTS-HQ Control Panel (port 8080)
+  website:
+    build:
+      context: ./website
+      dockerfile: Dockerfile
+    image: agents-hq-website:latest
+    container_name: agents-website
+    restart: unless-stopped
+    logging: *logging
+    network_mode: host          # reach agents at localhost:8763-8770, MySQL at 3306
+    # No Docker socket and no agent source mounts: logs are tailed from reports/logs,
+    # watchlist / onion targets live as JSON in runtime/config.
+    volumes:
+      - ./reports:/agents-hq/reports
+      - ./runtime:/agents-hq/runtime
+      - ./data:/agents-hq/data:ro
+      # schema migrations live outside the website build context; applied at startup
+      - ./mysql/migrations:/agents-hq/mysql/migrations:ro
+      - ./agent_01_osint/.env:/agents-hq/agent_01_osint/.env
+    environment:
+      - REPORTS_DIR=/agents-hq/reports
+      - AGENTS_BASE_DIR=/agents-hq
+      - MIGRATIONS_DIR=/agents-hq/mysql/migrations
+      - AGENT_WEBHOOK_TOKEN=${AGENT_WEBHOOK_TOKEN:-}
+      - MYSQL_HOST=localhost
+      - MYSQL_PORT=3306
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-agents_hq}
+      - MYSQL_USER=${MYSQL_USER:-agents}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?set MYSQL_PASSWORD in the root .env}
+      # Optional: outbound proxy the Proxy status dot checks (host:port reachability).
+      # - PROXY_URL=${PROXY_URL:-}
+      # Login uses the account seeded in runtime/auth.json (default GEPD2, see README).
+    depends_on:
+      - mysql
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/status || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # Website TLS proxy - terminates HTTPS on 127.0.0.1:8443 and forwards to the
+  # app on 127.0.0.1:8080. Cert is self-signed, generated by setup_stack.py.
+  website-tls:
+    image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    container_name: agents-website-tls
+    restart: unless-stopped
+    logging: *logging
+    network_mode: host
+    volumes:
+      - ./runtime/nginx-website.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./runtime/certs:/etc/nginx/certs:ro
+      - ./runtime/website-50x.html:/usr/share/nginx/html/50x.html:ro
+      - ./website/static/favicon.svg:/usr/share/nginx/html/favicon.svg:ro
+    depends_on:
+      - website
+
+
+# Named Volumes
+volumes:
+  n8n_data:
+    driver: local
+  mysql_data:
+    driver: local

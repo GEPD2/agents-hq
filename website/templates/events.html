@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Event Log{% endblock %}
+{% block nav_events %}active{% endblock %}
+{% block breadcrumb %}Event Log{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div class="page-title">Event Log</div>
+  <div class="page-sub">What every agent did and when, in UTC (hover a time for local time). Read-only, shared by all agents.</div>
+</div>
+
+<div class="card">
+  <div class="card-header" style="flex-wrap:wrap;gap:8px">
+    <select id="ev-agent" class="input-sm" data-act="loadEvents" data-on="change">
+      <option value="">All agents</option>
+      <option value="01">01 OSINT</option><option value="02">02 Recon</option>
+      <option value="04">04 Orchestrator</option><option value="05">05 Red Team</option>
+      <option value="06">06 Ghidra RE</option><option value="07">07 Crypto</option>
+      <option value="08">08 News Intel</option><option value="09">09 Market Intel</option>
+      <option value="10">10 Dark Web</option>
+    </select>
+    <select id="ev-type" class="input-sm" data-act="loadEvents" data-on="change">
+      <option value="">All events</option>
+      <option value="run_start">run_start</option><option value="run_end">run_end</option>
+      <option value="report_written">report_written</option><option value="tool_call">tool_call</option>
+      <option value="error">error</option><option value="webhook_rejected">webhook_rejected</option>
+    </select>
+    <label class="text-muted" style="font-size:11px;display:flex;align-items:center;gap:4px">
+      <input type="checkbox" id="ev-auto" checked> auto-refresh 10s
+    </label>
+    <span id="ev-count" class="text-muted" style="margin-left:auto;font-size:11px"></span>
+  </div>
+  <table class="table" style="width:100%">
+    <thead>
+      <tr><th>Time (UTC)</th><th>Agent</th><th>Event</th><th>Status</th><th>Target</th><th>Report</th><th>Detail</th></tr>
+    </thead>
+    <tbody id="ev-tbody">
+      <tr><td colspan="7" class="empty"><span class="spinner"></span></td></tr>
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/events.js"></script>
+{% endblock %}
