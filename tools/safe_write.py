@@ -29,7 +29,30 @@ def safe_report_path(reports_dir: Path, filename: str, prefix: str) -> Path:
     return path
 
 
-def write_report(reports_dir: Path, filename: str, content: str, prefix: str) -> Path:
+LEVELS = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+
+
+def unescape_if_needed(content: str) -> str:
+    """Some models send file_write content still JSON-escaped: no real newline, many literal \\n.
+    That renders as one run-on paragraph, so turn the escapes back into characters."""
+    literal, real = content.count("\\n"), content.count("\n")
+    # all escaped, or mostly escaped with a few real breaks mixed in (lab result-010, Agent-08)
+    if literal >= 2 and (real == 0 or literal >= 3 and literal >= real):
+        return content.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+    return content
+
+
+def priority_comment(counts: dict) -> str:
+    """Machine-readable tier counts from the agent's own scoring; the panel reads this instead of
+    counting the words CRITICAL / HIGH in headings."""
+    return "<!-- agents-hq priority: " + " ".join(f"{k}={int(counts.get(k, 0))}" for k in LEVELS) + " -->"
+
+
+def write_report(reports_dir: Path, filename: str, content: str, prefix: str,
+                 priority: dict | None = None) -> Path:
+    content = unescape_if_needed(content)
+    if priority is not None:
+        content = content.rstrip("\n") + "\n\n" + priority_comment(priority) + "\n"
     path = safe_report_path(reports_dir, filename, prefix)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")

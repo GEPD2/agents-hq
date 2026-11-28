@@ -62,3 +62,40 @@ def test_logged_run_records_start_end_error(monkeypatch, tmp_path):
         pass
     evs = [json.loads(l)["event"] for l in (tmp_path / "events" / "events.jsonl").read_text().splitlines()]
     assert evs == ["run_start", "run_end", "run_start", "error"]
+
+
+def test_logged_run_llm_interruption_is_partial_not_crash(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+
+    @event_log.logged_run("08")
+    def run():
+        raise RuntimeError("Ollama call failed (model m): stopped by the operator (Settings > LLM model > Stop)")
+
+    out = run()                     # no exception
+    assert "run ended without the LLM" in out
+    rows = [json.loads(l) for l in (tmp_path / "events" / "events.jsonl").read_text().splitlines()]
+    assert [r["event"] for r in rows] == ["run_start", "error", "run_end"] and rows[-1]["status"] == "partial"
+
+
+def test_logged_run_other_runtime_errors_still_raise(monkeypatch, tmp_path):
+    import pytest
+    _setup(monkeypatch, tmp_path)
+
+    @event_log.logged_run("08")
+    def run():
+        raise RuntimeError("something else broke")
+    with pytest.raises(RuntimeError):
+        run()
+
+
+def test_run_end_names_the_report(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+
+    @event_log.logged_run("08")
+    def run():
+        event_log.log_event("08", "report_written", report="/r/INTEL_x.md")
+        return "ok"
+
+    run()
+    rows = [json.loads(l) for l in (tmp_path / "events" / "events.jsonl").read_text().splitlines()]
+    assert rows[-1]["event"] == "run_end" and rows[-1]["report"] == "INTEL_x.md"

@@ -50,7 +50,10 @@ import xml.etree.ElementTree as ET
 import email.utils
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from llm_config import agent_model
+import react_guard
+import report_builder
+import replay
+from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import webhook_guard
 from safe_write import write_report
 from event_log import log_event, tee_stdout
@@ -59,6 +62,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evidence
 
 AGENT_ID = "10"
+PRIORITY_COUNTS: dict = {}   # tier counts of the current run, written into the report
+CURRENT_ITEMS: list = []     # scored items of the current run, listed in the report by code
 LAST_REPORT: Path | None = None
 
 # Config
@@ -668,6 +673,7 @@ def deduplicate(items: list[dict]) -> list[dict]:
 
 def score_and_filter(items: list[dict],
                       max_items: int = MAX_ITEMS_FOR_LLM) -> list[dict]:
+    replay.save_fixture(AGENT_ID, items)
     deduped = deduplicate(items)
     for item in deduped:
         item["score"] = score_item(item)
@@ -681,6 +687,8 @@ def score_and_filter(items: list[dict],
     cprint(C_PHASE,
            f"[FILTER] {len(deduped)} unique → top {len(result)} | "
            f"CRITICAL:{critical} HIGH:{high} MEDIUM:{medium} LOW:{low}")
+    PRIORITY_COUNTS.update(CRITICAL=critical, HIGH=high, MEDIUM=medium, LOW=low)
+    CURRENT_ITEMS[:] = result
     return result
 
 
@@ -714,12 +722,37 @@ def tool_extract_iocs(text: str) -> str:
     return "[EXTRACT_IOCS] Extracted:\n" + "\n".join(f"  {p}" for p in parts)
 
 
-def tool_rag_lookup(query: str) -> str:
-    cprint(C_TOOL, f"  [RAG_LOOKUP] {query[:60]}")
-    import sys
-    sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
+MAX_LOOKUP_TERMS = 20
+
+
+def _as_terms(query) -> list[str]:
+    """A list, or a comma / semicolon separated string of short names, becomes several terms."""
+    if isinstance(query, list):
+        terms = [str(q).strip() for q in query]
+    else:
+        q = str(query or "").strip()
+        parts = [x.strip() for x in re.split(r"[;,]", q)]
+        terms = parts if len(parts) > 1 and all(0 < len(x) <= 60 for x in parts) else [q]
+    seen, out = set(), []
+    for t in terms:
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out[:MAX_LOOKUP_TERMS]
+
+
+def tool_rag_lookup(query) -> str:
+    """One call for many names (lab result-012: one rag_lookup per group took 11 of 14 iterations)."""
     from rag_mysql import rag_lookup
-    return rag_lookup(query)
+    terms = _as_terms(query)
+    cprint(C_TOOL, f"  [RAG_LOOKUP] {len(terms)} term(s): {', '.join(terms)[:80]}")
+    if len(terms) <= 1:
+        return rag_lookup(terms[0] if terms else "")
+    parts = []
+    for t in terms:
+        res = rag_lookup(t, n_results=1)
+        parts.append(f"- {t}: " + ("no prior context" if "Not in knowledge base" in res else res.split(":\n", 1)[-1][:300]))
+    return "[RAG_LOOKUP] " + str(len(terms)) + " names checked:\n" + "\n".join(parts)
 
 
 def tool_rag_ingest(text: str, doc_id: str | None = None) -> str:
@@ -742,7 +775,12 @@ def tool_update_threat_actor(name: str, data: str) -> str:
 def tool_file_write(filename: str, content: str) -> str:
     cprint(C_TOOL, f"  [FILE_WRITE] {filename}")
     try:
-        out_path = write_report(REPORTS_DIR, filename, content, "DARKWEB_")
+        out_path = write_report(REPORTS_DIR, filename, report_builder.compose(content, CURRENT_ITEMS, {
+            "agent": "Agent-" + AGENT_ID, "model": agent_model(AGENT_MODEL_DEFAULT),
+            "generated (UTC)": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            "items analysed": len(CURRENT_ITEMS),
+            "priority": " ".join(f"{k}={v}" for k, v in PRIORITY_COUNTS.items())}, PRIORITY_COUNTS),
+            "DARKWEB_", priority=PRIORITY_COUNTS)
     except ValueError as e:
         log_event(AGENT_ID, "error", "rejected", detail=f"file_write: {e}")
         return f"[FILE_WRITE] Refused: {e}"
@@ -761,8 +799,8 @@ TOOL_SCHEMA = [
     },
     {
         "name":        "rag_lookup",
-        "description": "Check if a threat actor, victim company, or IOC is already in the knowledge base.",
-        "parameters":  {"query": "Search string (e.g. 'LockBit victims 2024' or 'ACME Corp breach')."}
+        "description": "Check prior context for MANY names in ONE call: pass a JSON list of every group and victim to check.",
+        "parameters":  {"query": "JSON list of names, e.g. [\"Qilin\", \"LockBit\", \"ACME Corp\"] (a single string also works)."}
     },
     {
         "name":        "rag_ingest",
@@ -771,10 +809,9 @@ TOOL_SCHEMA = [
     },
     {
         "name":        "update_threat_actor",
-        "description": "Upsert a structured threat actor profile (persists across runs). Use for every active ransomware group.",
+        "description": "Upsert threat actor profiles (persist across runs). Send ALL active groups in ONE call.",
         "parameters":  {
-            "name": "Threat actor / group name (e.g. 'LockBit', 'BlackCat').",
-            "data": "Structured profile data: known victims, TTPs, sectors targeted, infrastructure, aliases, activity level."
+            "profiles": "JSON list of {\"name\": group name, \"data\": victims this run, sectors, countries, TTPs, infrastructure}."
         }
     },
     {
@@ -787,7 +824,13 @@ TOOL_SCHEMA = [
     },
 ]
 
+# Every name dispatch_tool() handles; parse_action() maps loose spellings onto these.
+TOOL_NAMES = ("extract_iocs", "rag_lookup", "rag_ingest", "update_threat_actor", "file_write")
+
+
 def dispatch_tool(name: str, params: dict) -> str:
+    if replay.ACTIVE and name in replay.SIDE_EFFECT_TOOLS:
+        return replay.skipped(name)
     if name == "extract_iocs":
         return tool_extract_iocs(params.get("text", ""))
     elif name == "rag_lookup":
@@ -795,22 +838,40 @@ def dispatch_tool(name: str, params: dict) -> str:
     elif name == "rag_ingest":
         return tool_rag_ingest(params.get("text", ""), params.get("doc_id"))
     elif name == "update_threat_actor":
-        return tool_update_threat_actor(
-            params.get("name", "unknown"), params.get("data", "")
-        )
+        profiles = params.get("profiles")
+        if not isinstance(profiles, list) or not profiles:
+            profiles = [params]
+        done, skipped = [], 0
+        for prof in profiles[:MAX_LOOKUP_TERMS]:
+            if not isinstance(prof, dict):
+                continue
+            # models write "group" or "actor" for the name (lab result-014 created a row "UNKNOWN")
+            name = str(prof.get("name") or prof.get("group") or prof.get("actor") or "").strip()
+            if not name or name.lower() in ("unknown", "n/a", "none", "group", "name"):
+                skipped += 1
+                continue
+            data = prof.get("data") or {k: v for k, v in prof.items() if k not in ("name", "group", "actor")}
+            done.append(tool_update_threat_actor(name, data if isinstance(data, str) else json.dumps(data)))
+        msg = f"[UPDATE_TA] {len(done)} profile(s) written"
+        if skipped:
+            msg += f", {skipped} skipped: each profile needs \"name\" (the group name)"
+        return msg + (":\n" + "\n".join(done) if done else "")
     elif name == "file_write":
         return tool_file_write(
             params.get("filename", "darkweb.md"), params.get("content", "")
         )
-    return f"[DISPATCH] Unknown tool: {name}"
+    return react_guard.unknown_tool(name, TOOL_NAMES)
 
 
 # OLLAMA CALL
 def ollama_call(messages: list[dict], stream: bool = True) -> str:
+    _model = require_loaded("agent", AGENT_MODEL_DEFAULT)   # never loads; raises if stopped
     payload = json.dumps({
-        "model":    agent_model(AGENT_MODEL_DEFAULT),
+        "model":    _model,
+        **call_options(_model),
         "messages": messages,
         "stream":   stream,
+        "options":  {"stop": react_guard.STOP, **GEN_OPTIONS},
     }).encode()
     req = urllib.request.Request(
         f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat",
@@ -818,8 +879,10 @@ def ollama_call(messages: list[dict], stream: bool = True) -> str:
     )
     full_text = ""
     try:
+        guard = CallGuard()
         with urllib.request.urlopen(req, timeout=240) as resp:
             for raw_line in resp:
+                guard.check()   # total time limit + operator Stop; raising closes the stream
                 line = raw_line.decode().strip()
                 if not line:
                     continue
@@ -871,7 +934,12 @@ def build_system_prompt(lookback_hours: int, item_count: int,
         for t in TOOL_SCHEMA
     )
     watchlist_sample = ", ".join(sorted(WATCHLIST_NAMES)[:12]) + "..."
-    return f"""You are Agent-10 - the dark web intelligence analyst for the AGENTS-HQ security platform.
+    counts_line = report_builder.counts_instruction(PRIORITY_COUNTS)
+    report_instructions = report_builder.ANALYSIS_INSTRUCTIONS.format(
+        title="AGENTS-HQ Dark Web Intel Brief", ts=ts, extra='  ## Threat Actor Notes       groups active this run, sectors and countries hit, TTPs if known\n')
+    return f"""Current date and time: {ts}. The items below were collected live today from real sources; treat them as current, real intelligence, never as hypothetical or future events.
+
+You are Agent-10 - the dark web intelligence analyst for the AGENTS-HQ security platform.
 
 Run timestamp  : {ts}
 Lookback       : last {lookback_hours} hours
@@ -894,58 +962,38 @@ ReAct format - follow exactly:
 Conclude with:
   FINAL: <one-paragraph executive summary for the operator>
 
-Analysis workflow:
-  1. For every CRITICAL item (score ≥ 80): call rag_lookup to check prior context.
-  2. For any item containing wallets, hashes, .onion addresses, or credentials: call extract_iocs.
-  3. For every active ransomware group in the data: call update_threat_actor with a structured
-     profile (victims this run, sectors, countries, TTPs, infrastructure if known).
-  4. Compose the full dark web intelligence report.
-  5. Call rag_ingest with the complete brief.
-  6. Call file_write with the full structured report.
+Analysis workflow (about five tool calls in total; never one call per name):
+  1. ONE rag_lookup with "query" as a JSON list of every group and CRITICAL victim in the data.
+  2. Only if an item contains wallets, hashes, .onion addresses or credentials: ONE extract_iocs with that text.
+  3. ONE update_threat_actor with "profiles": a JSON list covering every active ransomware group.
+  4. Call file_write with the report (analysis sections, see below).
+  5. Call rag_ingest with the executive summary, then FINAL.
 
 Threat-nexus rules:
   RANSOMWARE VICTIM matching watchlist - immediately flag in CRITICAL section.
-    → Recommend Agent-01 OSINT on victim domain; Agent-02 CVE recon on their stack.
+    → Recommend Agent-01 passive OSINT on the victim domain (victims are third parties).
   NEW EXPLOIT FOR SALE - cross-reference CVE with Agent-08 advisories.
-    → Recommend Agent-02 scan; Agent-05 red team update.
+    → Cross-reference with Agent-08; Agent-02 only against the operator's own authorised hosts.
   CREDENTIAL DUMP - extract volume, sectors, and pass to Agent-06 for hash cracking context.
   MALWARE HASH - forward to Agent-06 for RE and YARA generation.
   NEW GROUP / REBRAND - note infrastructure and TTPs for Agent-05 ATT&CK mapping.
 
-Report structure to produce:
-  # AGENTS-HQ Dark Web Intel Brief - {ts}
-  # # Run Metadata
-  # # CRITICAL - New Ransomware Victims & Active Campaigns
-  # # Credential Leaks & Data Dumps
-  # # Exploit Marketplace (New Tools for Sale)
-  # # Threat Actor Profiles (Updated This Run)
-  # # Malware Samples → Agent-06 Queue
-  # # IOCs Extracted (wallets, hashes, .onion addresses, Telegram channels)
-  # # Platform Recommendations (specific Agent-01/02/05/06 action items)
+{report_instructions}
+{counts_line}
 
 Rules:
   1. Do not repeat a tool call with identical parameters.
-  2. All CRITICAL items must appear in the report.
-  3. update_threat_actor must be called for every distinct ransomware group in the data.
+  2. Discuss every CRITICAL item in Key Findings (the item list itself is added by the platform).
+  3. One update_threat_actor call whose profiles list covers every distinct ransomware group in the data.
   4. Platform Recommendations must name the specific agent and target.
+  4b. Agent-02 and Agent-05 act only on targets the operator is authorised to test (own assets); never recommend them against a company, victim or filer named in the items.
   5. Report filename: DARKWEB_{ts.replace('-','').replace(':','').replace(' ','_')[:15]}.md
 """
 
 
 def parse_action(text: str) -> tuple[str | None, dict | None]:
-    action_m = re.search(r"ACTION:\s*(\w+)", text, re.IGNORECASE)
-    params_m = re.search(r"PARAMS:\s*(\{.*?\})", text, re.DOTALL | re.IGNORECASE)
-    if not action_m:
-        return None, None
-    tool_name = action_m.group(1).strip()
-    params    = {}
-    if params_m:
-        try:
-            params = json.loads(params_m.group(1))
-        except json.JSONDecodeError:
-            for m in re.finditer(r'"(\w+)"\s*:\s*"([^"]*)"', params_m.group(1)):
-                params[m.group(1)] = m.group(2)
-    return tool_name, params
+    """ACTION + PARAMS from LLM output; the tool name is matched case- and separator-insensitively."""
+    return react_guard.parse_action(text, TOOL_NAMES)
 
 
 def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
@@ -968,15 +1016,25 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
     action_history = []
     final_output   = ""
 
+    report_done, nudged = False, False
+
     while iteration < MAX_ITERATIONS:
         iteration += 1
+        if react_guard.near_limit(iteration, MAX_ITERATIONS, report_done):
+            cprint(C_WARN, "  [GUARD] two steps left without a report: asking for file_write")
+            messages.append({"role": "user", "content": react_guard.WRITE_NOW})
         cprint(C_PHASE, f"\nIteration {iteration}/{MAX_ITERATIONS} ")
         cprint(C_THINK, "  [LLM] Analyzing...")
 
-        response = ollama_call(messages, stream=True)
+        response = react_guard.first_step(ollama_call(messages, stream=True))
         messages.append({"role": "assistant", "content": response})
 
-        if "FINAL:" in response:
+        if react_guard.is_final(response) and not report_done and not nudged:
+            nudged = True
+            cprint(C_WARN, "  [GUARD] FINAL before any report: asking for file_write")
+            messages.append({"role": "user", "content": react_guard.NUDGE})
+            continue
+        if react_guard.is_final(response):
             fm = re.search(r"FINAL:\s*(.*)", response, re.DOTALL)
             if fm:
                 final_output = fm.group(1).strip()
@@ -1001,6 +1059,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
             action_history.append(action_key)
             cprint(C_TOOL, f"\n  → {tool_name}({params})")
             observation = dispatch_tool(tool_name, params)
+            report_done = report_done or react_guard.report_written(tool_name, observation)
 
         cprint(C_OBS,
                f"\n  [OBS] {observation[:400]}{'...' if len(observation) > 400 else ''}")
@@ -1010,11 +1069,20 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
         cprint(C_WARN, "\n[!] Max iterations reached.")
         final_output = "[Agent-10] Analysis complete. See reports/ for DARKWEB_*.md output."
 
+    # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes
+    if final_output and not final_output.startswith("[Agent-"):
+        if LAST_REPORT is not None:
+            report_builder.fill_summary(LAST_REPORT, final_output)
+        elif CURRENT_ITEMS:
+            tool_file_write(f"DARKWEB_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_auto.md",
+                            f"# AGENTS-HQ Dark Web Intel Brief - {ts}\n\n## Executive Summary\n\n{final_output}\n")
+
     return final_output
 
 
 # MAIN PIPELINE
-def _finalize_report(ev: dict | None, ts_status: dict, mappings: list[dict]) -> None:
+def _finalize_report(ev: dict | None, ts_status: dict, mappings: list[dict],
+                     interrupted: str | None = None) -> None:
     """Append the code-generated ATT&CK and Evidence sections, then hash the final report."""
     report = LAST_REPORT
     text = report.read_text(encoding="utf-8") if report and report.exists() else ""
@@ -1025,6 +1093,8 @@ def _finalize_report(ev: dict | None, ts_status: dict, mappings: list[dict]) -> 
     for subject, tids in attack_map.techniques_by_subject([m for m in all_maps if m["confidence"] == "high"]).items():
         detail = [{"id": m["technique_id"], "name": m["technique"], "source": m["source"],
                    "confidence": m["confidence"]} for m in all_maps if m["subject"] == subject]
+        if replay.ACTIVE:
+            continue
         try:
             from rag_mysql import set_threat_actor_techniques
             set_threat_actor_techniques(subject, detail)
@@ -1032,11 +1102,14 @@ def _finalize_report(ev: dict | None, ts_status: dict, mappings: list[dict]) -> 
             pass
 
     if run_id:
-        attack_map.store_db(run_id, all_maps)
+        attack_map.store_db(run_id, llm_maps)   # deterministic mappings were stored before the LLM step
     if not report or not report.exists():
         cprint(C_WARN, "[EVIDENCE] LLM wrote no report; evidence kept without a report link.")
         if ev:
-            evidence.store_db(run_id, ev["manifest_sha256"], ts_status, None)
+            if interrupted:
+                evidence.set_run_state(run_id, "stopped", interrupted)
+            else:
+                evidence.set_run_state(run_id, "finished_no_report")
         return
 
     extra = attack_map.section_markdown(all_maps, rejected)
@@ -1047,6 +1120,7 @@ def _finalize_report(ev: dict | None, ts_status: dict, mappings: list[dict]) -> 
     if ev:
         evidence.record_report(run_id, report)
         evidence.store_db(run_id, ev["manifest_sha256"], ts_status, report.name)
+        evidence.set_run_state(run_id, "finished")
 
 
 def run_pipeline(lookback_hours: int = DEFAULT_LOOKBACK_HOURS,
@@ -1064,6 +1138,7 @@ def run_pipeline(lookback_hours: int = DEFAULT_LOOKBACK_HOURS,
               detail=f"lookback={lookback_hours}h tor={tor_enabled} tracks={sorted(enabled_tracks) if enabled_tracks else 'all'}")
     global LAST_REPORT
     LAST_REPORT = None
+    ev = None
     try:
         raw_items = collect_all(lookback_hours, enabled_tracks, tor_enabled)
 
@@ -1080,32 +1155,49 @@ def run_pipeline(lookback_hours: int = DEFAULT_LOOKBACK_HOURS,
                 cprint(C_PHASE, f"\n[EVIDENCE] {ev['run_id']}  manifest sha256 {ev['manifest_sha256'][:16]}...")
                 ts_status = evidence.timestamp(ev["run_id"])
                 cprint(C_PHASE, f"[EVIDENCE] RFC 3161 (FreeTSA): {ts_status.get('tsa_status')} {ts_status.get('gen_time') or ''}")
+                # in the DB now, so a run that later hangs or crashes is still indexed
+                evidence.store_db(ev["run_id"], ev["manifest_sha256"], ts_status, None)
+                evidence.set_run_state(ev["run_id"], "running")
             except Exception as e:
                 cprint(C_WARN, f"[EVIDENCE] capture failed: {e}")
                 log_event(AGENT_ID, "error", "failed", detail=f"evidence: {e}")
 
         mappings = attack_map.map_items(raw_items)
+        if ev:
+            attack_map.store_db(ev["run_id"], mappings)
         scored_items = score_and_filter(raw_items)
 
         if not scored_items:
             cprint(C_WARN, "[!] No items collected. Check network / feeds.")
+            if ev:
+                evidence.set_run_state(ev["run_id"], "finished_no_report", "no scored items")
             log_event(AGENT_ID, "run_end", "empty", detail="no items collected")
             return "No items collected."
 
-        llm_status = "ok"
+        llm_status, interrupted = "ok", None
         try:
             summary = analyze_with_llm(scored_items, lookback_hours, tor_enabled)
         except RuntimeError as e:
             # evidence and ATT&CK are already computed: record them even without an LLM report
             cprint(C_WARN, f"[!] {e}")
             log_event(AGENT_ID, "error", "failed", detail=str(e))
-            summary, llm_status = f"LLM unavailable: {e}", "partial"
-        _finalize_report(ev, ts_status, mappings)
+            summary, llm_status, interrupted = f"LLM unavailable: {e}", "partial", str(e)
+        _finalize_report(ev, ts_status, mappings, interrupted)
     except Exception as e:
         log_event(AGENT_ID, "error", "failed", detail=str(e))
+        if ev:
+            try:
+                evidence.set_run_state(ev["run_id"], "failed", str(e))
+            except Exception:
+                pass
         raise
+    if llm_status == "ok" and LAST_REPORT is None:
+        llm_status = "partial"
+    distinct = len({m["technique_id"] for m in mappings})
     log_event(AGENT_ID, "run_end", llm_status, report=LAST_REPORT,
-              detail=f"items={len(scored_items)} run_id={ev['run_id'] if ev else 'none'} techniques={len(mappings)}")
+              detail=(f"items={len(scored_items)} run_id={ev['run_id'] if ev else 'none'} "
+                      f"techniques={distinct} mappings={len(mappings)}"
+                      + ("" if LAST_REPORT else " no report")))
 
     cprint(C_HEAD,
            f"\n[DONE] Run complete at {datetime.now(timezone.utc).strftime('%H:%M UTC')}")
@@ -1226,6 +1318,22 @@ def start_webhook_server():
 
 
 # ENTRY POINT
+
+def run_replay(path: str) -> None:
+    """Analysis + report on a saved fixture (tools/replay.py): same input every time, no side effects."""
+    global REPORTS_DIR
+    fx = replay.start(path)
+    REPORTS_DIR = replay.REPLAY_DIR
+    cprint(C_HEAD, f"[REPLAY] {replay.SOURCE}: {len(fx['items'])} raw items")
+    scored = score_and_filter(fx["items"])
+    try:
+        analyze_with_llm(scored, int(fx.get("meta", {}).get("lookback_hours") or DEFAULT_LOOKBACK_HOURS), False)
+    except RuntimeError as e:
+        print(f"[REPLAY] LLM unavailable: {e}")
+    _finalize_report(None, {}, attack_map.map_items(fx["items"]))
+    replay.write_sidecar(LAST_REPORT, CURRENT_ITEMS)
+    print(f"[REPLAY] report: {LAST_REPORT}")
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(
@@ -1241,12 +1349,17 @@ def main():
                         help="Clearnet only without prompting")
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--n8n-server",  action="store_true")
+    parser.add_argument("--replay", metavar="FIXTURE", help="analyse a saved fixture (reports/fixtures/), no side effects")
     parser.add_argument("--verify",      metavar="RUN_ID",
                         help="Re-check hashes, RFC 3161 token and custody chain for one evidence run")
     parser.add_argument("--retimestamp", metavar="RUN_ID",
                         help="Retry a failed RFC 3161 timestamp for one evidence run")
     args = parser.parse_args()
     tee_stdout(AGENT_ID)
+
+    if args.replay:
+        run_replay(args.replay)
+        return
 
     if args.verify or args.retimestamp:
         run_id = args.verify or args.retimestamp
@@ -1262,6 +1375,8 @@ def main():
         sys.exit(0 if res["ok"] else 1)
 
     if args.n8n_server:
+        for run_id in evidence.mark_unfinished_aborted():
+            log_event(AGENT_ID, "error", "aborted", detail=f"evidence run {run_id} never finished (marked aborted)")
         start_webhook_server()
         return
 

@@ -35,7 +35,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from llm_config import agent_model
+from llm_config import agent_model, require_loaded, call_options, CallGuard, NUM_CTX
+import react_guard
 from safe_write import write_report
 from event_log import log_event, logged_run, tee_stdout
 
@@ -397,7 +398,8 @@ TOOLS = {
 
 
 def dispatch_tool(name, inp):
-    name = name.strip().lower()
+    # FILE_WRITE, file-write, fileWrite ... all mean file_write (react_guard.canonical_tool)
+    name = react_guard.canonical_tool(name, list(TOOLS)) or name.strip().lower()
     if name not in TOOLS:
         return f"[ERROR] Unknown tool '{name}'. Available: {list(TOOLS.keys())}"
     if name == "file_write":
@@ -411,15 +413,17 @@ def dispatch_tool(name, inp):
 # LLM
 def call_llm(messages):
     url = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat"
+    _model = require_loaded("agent", AGENT_MODEL_DEFAULT)   # never loads; raises if stopped
     payload = {
-        "model":    agent_model(AGENT_MODEL_DEFAULT),
+        "model":    _model,
+        **call_options(_model),
         "messages": messages,
         "stream":   True,
         "think":    False,          # disable separate thinking - use stop tokens instead
         "options": {
             "temperature": 0.1,
             "num_predict": 1024,    # total token budget (thinking + content)
-            "num_ctx":     8192,
+            "num_ctx":     NUM_CTX,
             "top_p":       0.9,
             "stop": ["\nOBSERVATION:", "[Wait", "[After",
                      "\nTHOUGHT:\nACTION:"]   # prevent second block
@@ -437,7 +441,13 @@ def call_llm(messages):
     in_think      = False
     think_opened  = False
 
+    guard = CallGuard()
     for line in r.iter_lines():
+        try:
+            guard.check()   # total time limit + operator Stop
+        except RuntimeError:
+            r.close()      # dropping the connection makes Ollama stop generating
+            raise
         if not line:
             continue
         data        = json.loads(line)

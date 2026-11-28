@@ -23,7 +23,7 @@ AGENTS: dict[str, dict] = {
         "name": "Task Researcher",
         "port": None,
         "container": None,
-        "script": "agent_02_task/agent_02_task.py",
+        "script": "agent_02_task/agent.py",
         "webhook_path": None,
         "type": "subprocess",
         "description": "Deep task-specific research via web + LLM synthesis",

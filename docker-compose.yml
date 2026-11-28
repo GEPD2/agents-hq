@@ -31,6 +31,7 @@ x-agent-base: &agent-base
     REPORTS_DIR: /agents-hq/reports
     AGENT_WEBHOOK_TOKEN: ${AGENT_WEBHOOK_TOKEN:-}
     AGENT_MODEL: ${AGENT_MODEL:-qwen2.5:14b}
+    LLM_NUM_CTX: ${LLM_NUM_CTX:-12288}
     MYSQL_HOST: localhost
     MYSQL_PORT: "3306"
     MYSQL_DATABASE: ${MYSQL_DATABASE:-agents_hq}
@@ -328,6 +329,9 @@ services:
       - REPORTS_DIR=/agents-hq/reports
       - AGENTS_BASE_DIR=/agents-hq
       - MIGRATIONS_DIR=/agents-hq/mysql/migrations
+      # GPU memory for the warm-up fit check (the container cannot query the GPU)
+      - GPU_VRAM_GB=${GPU_VRAM_GB:-0}
+      - LLM_NUM_CTX=${LLM_NUM_CTX:-12288}
       - AGENT_WEBHOOK_TOKEN=${AGENT_WEBHOOK_TOKEN:-}
       - MYSQL_HOST=localhost
       - MYSQL_PORT=3306
@@ -338,9 +342,11 @@ services:
       # - PROXY_URL=${PROXY_URL:-}
       # Login uses the account seeded in runtime/auth.json (default GEPD2, see README).
     depends_on:
-      - mysql
+      mysql:
+        condition: service_healthy   # migrations run once at startup
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/status || exit 1"]
+      # python:3.12-slim has no wget; /login answers without a session
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/login', timeout=3)"]
       interval: 30s
       timeout: 10s
       retries: 3

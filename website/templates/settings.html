@@ -110,31 +110,37 @@
 <div class="card settings-section mt-3">
   <div class="card-header">
     <span class="card-title">LLM model</span>
-    <button class="btn btn-outline btn-sm" data-act="loadModels">Refresh list</button>
+    <button class="btn btn-outline btn-sm" data-act="loadModels">Refresh</button>
   </div>
   <div style="font-size:11px;color:var(--muted);margin-bottom:12px">
-    Pick any model installed in your local Ollama. Agents read the choice on every run, no restart needed.
-    Install more with <code>ollama pull &lt;name&gt;</code>, then Refresh.
+    Nothing is loaded until you press Warm up; the model then stays in memory until Stop.
+    While a model is stopped, agent runs are refused (they never load a model by themselves).
+    Stop also cancels an agent reply in progress within a few seconds, then the memory is freed.
   </div>
-  <div class="grid-2" style="gap:8px">
+  <div id="model-memory" class="text-muted" style="font-size:11px;margin-bottom:10px"></div>
+  <div class="grid-2" style="gap:12px">
     <div class="form-group">
       <label class="form-label" for="model-agent">Agents 01-10 and case briefs</label>
-      <div style="display:flex;gap:6px">
-        <select class="form-input w-full" id="model-agent"></select>
-        <button class="btn btn-primary btn-sm" data-act="saveModel" data-arg='["agent"]'>Save</button>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <select class="form-input" id="model-agent" style="flex:1;min-width:0"></select>
+        <button class="btn btn-primary btn-sm" data-act="warmModel" data-arg='["agent"]'>Warm up</button>
+        <button class="btn btn-outline btn-sm" data-act="stopModel" data-arg='["agent"]'>Stop</button>
       </div>
+      <div id="model-status-agent" style="font-size:11px;margin-top:6px"></div>
     </div>
     <div class="form-group">
       <label class="form-label" for="model-rag">Agent-03 RAG answers (query.py)</label>
-      <div style="display:flex;gap:6px">
-        <select class="form-input w-full" id="model-rag"></select>
-        <button class="btn btn-primary btn-sm" data-act="saveModel" data-arg='["rag"]'>Save</button>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <select class="form-input" id="model-rag" style="flex:1;min-width:0"></select>
+        <button class="btn btn-primary btn-sm" data-act="warmModel" data-arg='["rag"]'>Warm up</button>
+        <button class="btn btn-outline btn-sm" data-act="stopModel" data-arg='["rag"]'>Stop</button>
       </div>
+      <div id="model-status-rag" style="font-size:11px;margin-top:6px"></div>
     </div>
   </div>
   <div class="tscroll mt-3"><table class="table" style="width:100%">
-    <thead><tr><th>Installed model</th><th>Parameters</th><th>Quantization</th><th>Size</th></tr></thead>
-    <tbody id="models-tbody"><tr><td colspan="4" class="empty"><span class="spinner"></span></td></tr></tbody>
+    <thead><tr><th>Installed model</th><th>Parameters</th><th>Quantization</th><th>Size</th><th>In memory</th></tr></thead>
+    <tbody id="models-tbody"><tr><td colspan="5" class="empty"><span class="spinner"></span></td></tr></tbody>
   </table></div>
 </div>
 

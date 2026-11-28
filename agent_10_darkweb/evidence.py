@@ -201,8 +201,14 @@ def _openssl(args: list[str], data: bytes | None = None) -> subprocess.Completed
 
 
 def _write_status(d: Path, status: dict) -> None:
-    (d / "status.json").write_text(json.dumps(status, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-
+    """Merge into status.json (mutable, not part of the hashes): timestamp and run state share it."""
+    current = {}
+    try:
+        current = json.loads((d / "status.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        pass
+    current.update(status)
+    (d / "status.json").write_text(json.dumps(current, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 def read_status(run_id: str) -> dict:
     try:
@@ -362,6 +368,29 @@ def verify(run_id: str) -> dict:
     result["ok"] = all(c["ok"] for c in result["checks"])
     custody("verified", run_id, man_sha, "ok" if result["ok"] else "FAILED")
     return result
+
+
+def set_run_state(run_id: str, state: str, detail: str | None = None) -> None:
+    """running -> finished | finished_no_report | failed | aborted, kept in status.json."""
+    _write_status(run_dir(run_id), {"run_state": state, "run_state_utc": utc_now(),
+                                    **({"run_state_detail": detail[:300]} if detail else {})})
+
+
+def mark_unfinished_aborted() -> list[str]:
+    """Runs still 'running' when the agent server starts were cut off (crash, restart, hang)."""
+    out = []
+    if not EVIDENCE_DIR.exists():
+        return out
+    for d in sorted(p for p in EVIDENCE_DIR.iterdir() if p.is_dir() and p.name.startswith("DW_")):
+        try:
+            st = json.loads((d / "status.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            continue
+        if st.get("run_state") == "running":
+            set_run_state(d.name, "aborted", "agent restarted before the run finished")
+            custody("aborted", d.name, None, "agent restarted before the run finished")
+            out.append(d.name)
+    return out
 
 
 def store_db(run_id: str, manifest_sha: str, status: dict, report_file: str | None) -> None:

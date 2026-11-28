@@ -295,7 +295,28 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 
-// LLM model: list what Ollama has installed and save the choice to runtime/config/llm.json.
+// LLM model: nothing is loaded until Warm up; Stop unloads it. /api/ps is the source of truth.
+let modelPoll = null;
+
+function modelPill(st) {
+  const p = (st && st.phase) || "stopped";
+  const cls = { ready: "badge-low", warming: "badge-medium", error: "badge-critical" }[p] || "badge-high";
+  const label = { ready: "Ready", warming: "Warming up...", error: "Error", stopped: "Stopped" }[p] || p;
+  return `<span class="badge ${cls}">${escHtml(label)}</span>`;
+}
+
+function renderStatus(kind, d) {
+  const st = d.phase[kind] || {};
+  const name = (kind === "rag" ? d.rag_model : d.agent_model) || "";
+  const mem = d.loaded.find((m) => m.name === name);
+  let text = modelPill(st) + " ";
+  if (st.phase === "ready" && mem) text += `${escHtml(name)}: ${mem.ram_gb} GB RAM + ${mem.vram_gb} GB VRAM`;
+  else if (st.phase === "warming") text += `loading ${escHtml(st.model || name)}, this can take a minute`;
+  else if (st.phase === "error") text += escHtml(st.error || "");
+  else text += name ? `${escHtml(name)} chosen, not in memory: agent runs are refused` : "no model chosen";
+  document.getElementById(`model-status-${kind}`).innerHTML = text;
+}
+
 async function loadModels() {
   const tbody = document.getElementById("models-tbody");
   try {
@@ -303,41 +324,72 @@ async function loadModels() {
     const fill = (id, current, fallback) => {
       const sel = document.getElementById(id);
       const active = current || fallback;
-      const names = d.models.map((m) => m.name);
-      const opts = names.map((n) => `<option value="${escHtml(n)}"${n === active ? " selected" : ""}>${escHtml(n)}</option>`);
-      if (!names.includes(active)) {
+      const usable = d.models.filter((m) => m.selectable);
+      const opts = usable.map((m) => `<option value="${escHtml(m.name)}"${m.name === active ? " selected" : ""}>${escHtml(m.name)} (${m.size_gb} GB)</option>`);
+      if (!usable.some((m) => m.name === active)) {
         opts.unshift(`<option value="" selected disabled>${escHtml(active)} (not installed)</option>`);
       }
       sel.innerHTML = opts.join("");
     };
     fill("model-agent", d.agent_model, d.default_agent_model);
     fill("model-rag", d.rag_model, d.default_rag_model);
+    const m = d.memory || {};
+    document.getElementById("model-memory").textContent =
+      `Memory now: ${m.ram_available_gb} GB of ${m.ram_total_gb} GB RAM available` +
+      (m.vram_gb ? `, ${m.vram_gb} GB VRAM (GPU_VRAM_GB)` : ", VRAM not declared (set GPU_VRAM_GB in .env)");
     if (d.error) {
-      tbody.innerHTML = `<tr><td colspan="4" class="empty text-critical">${escHtml(d.error)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" class="empty text-critical">${escHtml(d.error)}</td></tr>`;
       return;
     }
+    renderStatus("agent", d);
+    renderStatus("rag", d);
     tbody.innerHTML = d.models.length
-      ? d.models.map((m) => `<tr><td style="font-family:monospace">${escHtml(m.name)}</td>
-          <td>${escHtml(m.parameters || "")}</td><td>${escHtml(m.quantization || "")}</td>
-          <td>${escHtml(String(m.size_gb))} GB</td></tr>`).join("")
-      : '<tr><td colspan="4" class="empty">No models installed. Run: ollama pull qwen2.5:14b</td></tr>';
+      ? d.models.map((x) => {
+          const inMem = d.loaded.find((l) => l.name === x.name);
+          const note = x.selectable ? "" : ` <span class="text-muted">(${escHtml((x.capabilities || []).join(", "))}, not selectable)</span>`;
+          return `<tr><td style="font-family:monospace">${escHtml(x.name)}${note}</td>
+            <td>${escHtml(x.parameters || "")}</td><td>${escHtml(x.quantization || "")}</td>
+            <td>${escHtml(String(x.size_gb))} GB</td>
+            <td>${inMem ? `${inMem.ram_gb} GB RAM + ${inMem.vram_gb} GB VRAM` : "-"}</td></tr>`;
+        }).join("")
+      : '<tr><td colspan="5" class="empty">No models installed. Example: ollama pull qwen2.5:14b</td></tr>';
+    const warming = ["agent", "rag"].some((k) => (d.phase[k] || {}).phase === "warming");
+    clearTimeout(modelPoll);
+    if (warming) modelPoll = setTimeout(loadModels, 3000);
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="4" class="empty text-critical">Error: ${escHtml(e.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" class="empty text-critical">Error: ${escHtml(e.message)}</td></tr>`;
   }
 }
 
-async function saveModel(kind) {
+async function warmModel(kind, force) {
   const name = document.getElementById(kind === "rag" ? "model-rag" : "model-agent").value;
+  const status = document.getElementById(`model-status-${kind}`);
   if (!name) { HUD.toast("Pick an installed model first", "error"); return; }
-  try {
-    await HUD.fetchJSON("/api/settings/models", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, name }),
-    });
-    HUD.toast(`${kind === "rag" ? "RAG" : "Agent"} model set to ${name}`, "success");
-  } catch (e) {
-    HUD.toast(`Could not save: ${e.message}`, "error");
+  const r = await fetch("/api/settings/models/warm", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind, name, force: !!force }),
+  });
+  const body = await r.json().catch(() => ({}));
+  if (r.status === 409 && body.needs_force) {
+    status.innerHTML = `<span class="badge badge-high">Low memory</span> ${escHtml(body.detail)} ` +
+      `<button class="btn btn-danger btn-sm"${act("warmModel", kind, true)}>Load anyway</button>`;
+    return;
   }
+  if (!r.ok) { HUD.toast(`Warm-up refused: ${body.detail || r.status}`, "error"); return; }
+  HUD.toast(`Loading ${name}...`, "success");
+  loadModels();
+}
+
+async function stopModel(kind) {
+  try {
+    const d = await HUD.fetchJSON("/api/settings/models/stop", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind }),
+    });
+    HUD.toast(`${d.model} stopped, memory freed`, "success");
+  } catch (e) {
+    HUD.toast(`Stop failed: ${e.message}`, "error");
+  }
+  loadModels();
 }
 
 document.addEventListener("DOMContentLoaded", loadModels);

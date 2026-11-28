@@ -545,13 +545,18 @@ def cmd_models(args):
         except ValueError as e:
             c(RED, str(e))
             return 1
-        c(GREEN, f"{'Agent-03 RAG' if args.rag else 'Agents'} will use {args.set} from the next run")
+        c(GREEN, f"{'Agent-03 RAG' if args.rag else 'Agents'} will use {args.set}. "
+                 "Nothing is loaded: warm it up in Settings > LLM model (agent runs are refused until then).")
     agent_now, rag_now = llm_config.agent_model(), llm_config.rag_model()
+    try:
+        in_memory = set(llm_config.loaded_models())
+    except Exception:
+        in_memory = set()
     if not models:
         c(YELLOW, "No models installed. Example: ollama pull qwen2.5:14b")
     for m in models:
         tags = [t for t, cur in (("agents", agent_now), ("rag", rag_now)) if m["name"] == cur]
-        mark = f"  <- {', '.join(tags)}" if tags else ""
+        mark = (f"  <- {', '.join(tags)}" if tags else "") + ("  [loaded]" if m["name"] in in_memory else "")
         print(f"  {m['name']:<40} {m.get('parameters') or '':>8} {m.get('quantization') or '':>8} {m['size_gb']:>6} GB{mark}")
     installed = {m["name"] for m in models}
     for label, cur in (("Agents", agent_now), ("Agent-03 RAG", rag_now)):

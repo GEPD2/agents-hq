@@ -75,3 +75,33 @@ def test_run_id_validation(ev):
     for bad in ("../x", "DW_/../../etc", "x"):
         with pytest.raises(ValueError):
             ev.run_dir(bad)
+
+
+def test_run_state_and_abort_on_restart(ev):
+    r = ev.capture(ITEMS, {})
+    ev.set_run_state(r["run_id"], "running")
+    assert ev.read_status(r["run_id"])["run_state"] == "running"
+    assert ev.mark_unfinished_aborted() == [r["run_id"]]
+    st = ev.read_status(r["run_id"])
+    assert st["run_state"] == "aborted"
+    assert ev.custody_entries(r["run_id"])[-1]["action"] == "aborted"
+    assert ev.verify_custody_chain()[0]
+    assert ev.mark_unfinished_aborted() == []
+
+
+def test_status_merge_keeps_timestamp_fields(ev, monkeypatch):
+    r = ev.capture(ITEMS, {})
+    monkeypatch.setattr(ev, "TSA_URL", "http://127.0.0.1:9/tsr")
+    monkeypatch.setattr(ev, "TSA_TIMEOUT", 1)
+    ev.timestamp(r["run_id"])
+    ev.set_run_state(r["run_id"], "finished")
+    st = ev.read_status(r["run_id"])
+    assert st["tsa_status"] == "failed" and st["run_state"] == "finished"
+
+
+def test_stopped_state_is_recorded(ev):
+    r = ev.capture(ITEMS, {})
+    ev.set_run_state(r["run_id"], "stopped", "stopped by the operator")
+    st = ev.read_status(r["run_id"])
+    assert st["run_state"] == "stopped" and "operator" in st["run_state_detail"]
+    assert ev.mark_unfinished_aborted() == []          # stopped is final, never re-marked aborted

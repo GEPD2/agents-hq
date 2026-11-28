@@ -51,7 +51,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from llm_config import agent_model
+from llm_config import agent_model, require_loaded, call_options, CallGuard, NUM_CTX
+import react_guard
 import webhook_guard
 from event_log import logged_run, tee_stdout
 
@@ -1323,7 +1324,8 @@ TOOLS = {
 }
 
 def dispatch_tool(name, inp, target, mode):
-    name = name.strip().lower()
+    # FILE_WRITE, file-write, fileWrite ... all mean file_write (react_guard.canonical_tool)
+    name = react_guard.canonical_tool(name, [*TOOLS, "file_write"]) or name.strip().lower()
     if name == "file_write":
         return tool_file_write_and_ingest(target, inp, mode)
     if name not in TOOLS:
@@ -1391,13 +1393,15 @@ STRICT RULES:
 # LLM
 def call_llm(messages):
     url     = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat"
+    _model = require_loaded("agent", AGENT_MODEL_DEFAULT)   # never loads; raises if stopped
     payload = {
-        "model":    agent_model(AGENT_MODEL_DEFAULT),
+        "model":    _model,
+        **call_options(_model),
         "messages": messages,
         "stream":   True,
         "think":    False,
         "options":  {"temperature": 0.1, "num_predict": 1024,
-                     "num_ctx": 8192, "top_p": 0.9,
+                     "num_ctx": NUM_CTX, "top_p": 0.9,
                      "stop": ["\nOBSERVATION:", "[Wait", "[After"]}
     }
     try:
@@ -1411,7 +1415,13 @@ def call_llm(messages):
     thinking_text = ""
     in_think = think_opened = False
 
+    guard = CallGuard()
     for line in r.iter_lines():
+        try:
+            guard.check()   # total time limit + operator Stop
+        except RuntimeError:
+            r.close()      # dropping the connection makes Ollama stop generating
+            raise
         if not line:
             continue
         data        = json.loads(line)

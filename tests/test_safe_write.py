@@ -20,3 +20,34 @@ def test_prefix_and_extension_forced(tmp_path):
 def test_write_report(tmp_path):
     p = write_report(tmp_path, "DARKWEB_1.md", "hello", "DARKWEB_")
     assert p.read_text() == "hello"
+
+
+def test_json_escaped_content_is_unescaped(tmp_path):
+    p = write_report(tmp_path, "DARKWEB_x.md", "# Brief\\n\\n## Run\\n- a \\\"quoted\\\" item", "DARKWEB_")
+    text = p.read_text()
+    assert text.splitlines()[:3] == ["# Brief", "", "## Run"] and '"quoted"' in text
+
+
+def test_real_newlines_are_left_alone(tmp_path):
+    body = "# Brief\nline with a literal \\n inside code\n"
+    assert write_report(tmp_path, "DARKWEB_y.md", body, "DARKWEB_").read_text() == body
+
+
+def test_priority_comment_appended(tmp_path):
+    p = write_report(tmp_path, "INTEL_z.md", "# r\n", "INTEL_", priority={"CRITICAL": 4, "MEDIUM": 2})
+    assert p.read_text().rstrip().endswith("<!-- agents-hq priority: CRITICAL=4 HIGH=0 MEDIUM=2 LOW=0 -->")
+
+
+def test_prompt_templates_have_no_mangled_headings():
+    import re
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    for f in root.glob("agent_*/*.py"):
+        bad = [l for l in f.read_text().splitlines() if re.match(r"^\s*# #+ ", l)]
+        assert not bad, (f.name, bad[:2])
+
+
+def test_mixed_real_and_literal_newlines(tmp_path):
+    body = "# Brief\n## Summary\\nLine one.\\n\\n## Findings\\n- a\\n- b"
+    text = write_report(tmp_path, "INTEL_m.md", body, "INTEL_").read_text()
+    assert "\\n" not in text and "## Findings\n- a\n- b" in text

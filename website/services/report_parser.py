@@ -8,7 +8,10 @@ REPORTS_DIR = Path(os.environ.get("REPORTS_DIR", "/agents-hq/reports"))
 AGENT_PREFIXES = {
     "osint": "01",
     "recon": "02",
+    "master": "04",
+    "redteam": "05",
     "re_": "06",
+    "crypto": "07",
     "intel": "08",
     "market": "09",
     "darkweb": "10",
@@ -19,7 +22,8 @@ IP_RE = re.compile(r'\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]
 CVE_RE = re.compile(r'\bCVE-\d{4}-\d{4,7}\b', re.IGNORECASE)
 HASH_RE = re.compile(r'\b[a-fA-F0-9]{32,64}\b')
 ONION_RE = re.compile(r'\b[a-z2-7]{16,56}\.onion\b', re.IGNORECASE)
-WALLET_BTC_RE = re.compile(r'\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b')
+# legacy (1..., 3...) and bech32 (bc1...) addresses; agent_10 already accepted bc1 (lab audit 2026-11-28)
+WALLET_BTC_RE = re.compile(r'\b(?:[13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[ac-hj-np-z02-9]{11,71})\b')
 WALLET_ETH_RE = re.compile(r'\b0x[a-fA-F0-9]{40}\b')
 DOMAIN_RE = re.compile(r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+(?:com|net|org|io|gov|edu|mil|ru|cn|de|uk|fr|nl|info|biz|xyz|top|cc|tk|pw)\b')
 
@@ -34,12 +38,25 @@ def get_agent_type(filename: str) -> str:
     return "unknown"
 
 
+_PRIORITY_COMMENT = re.compile(r"<!--\s*agents-hq priority:([^>]*)-->")
+_HEADING_OR_COMMENT = re.compile(r"^\s*(#|<!--)")
+
+
 def parse_priority_counts(content: str) -> dict:
+    """Tier counts of a report. Agents 08-10 write their own scoring as an HTML comment, which wins.
+    Older or other reports: count the words, but never in headings (template titles such as
+    "## CRITICAL - ..." are not findings) or comments."""
     counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    for m in PRIORITY_RE.finditer(content):
-        level = m.group(1).upper()
-        if level in counts:
-            counts[level] += 1
+    m = _PRIORITY_COMMENT.search(content)
+    if m:
+        for k, v in re.findall(r"(CRITICAL|HIGH|MEDIUM|LOW)=(\d+)", m.group(1)):
+            counts[k] = int(v)
+        return counts
+    for line in content.splitlines():
+        if _HEADING_OR_COMMENT.match(line):
+            continue
+        for w in PRIORITY_RE.findall(line):
+            counts[w.upper()] += 1
     return counts
 
 

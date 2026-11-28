@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "agent_10_darkweb"))
 import pytest  # noqa: E402
 
 import event_log  # noqa: E402
+import replay  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -21,4 +22,8 @@ def _isolate_event_log(tmp_path, monkeypatch):
     monkeypatch.setattr(event_log, "EVENTS_DIR", tmp_path / "events")
     monkeypatch.setattr(event_log, "EVENTS_FILE", tmp_path / "events" / "events.jsonl")
     monkeypatch.setattr(event_log, "LOGS_DIR", tmp_path / "logs")
+    # fixtures and replay reports also stay out of the real reports/ (tools/replay.py)
+    monkeypatch.setattr(replay, "FIXTURE_DIR", tmp_path / "fixtures")
+    monkeypatch.setattr(replay, "REPLAY_DIR", tmp_path / "replay")
+    monkeypatch.setattr(replay, "ACTIVE", False)
     yield

@@ -20,3 +20,18 @@ def test_statement_splitter():
     stmts = migrations._statements("CREATE TABLE a (x INT);\n\nCREATE TABLE b (y INT);\n")
     assert len(stmts) == 2
     assert stmts[0].startswith("CREATE TABLE a")
+
+
+def test_semicolon_inside_comment_does_not_split():
+    from services.migrations import _statements
+    sql = "-- one row per day; upserted on load\nCREATE TABLE a (x INT);\n-- next; one\nCREATE TABLE b (y INT);\n"
+    assert _statements(sql) == ["CREATE TABLE a (x INT)", "CREATE TABLE b (y INT)"]
+
+
+def test_shipped_migrations_split_cleanly():
+    from pathlib import Path
+    from services.migrations import _statements
+    root = Path(__file__).resolve().parents[2] / "mysql" / "migrations"
+    for f in sorted(root.glob("*.sql")):
+        for stmt in _statements(f.read_text()):
+            assert stmt.upper().startswith(("CREATE", "ALTER", "INSERT", "DROP", "UPDATE")), (f.name, stmt[:60])

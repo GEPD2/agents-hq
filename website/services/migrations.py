@@ -8,6 +8,7 @@ no raise) when MySQL is unreachable so it never blocks app startup.
 """
 
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +22,9 @@ MIGRATIONS_DIR = Path(os.environ.get(
 
 
 def _statements(sql: str) -> list[str]:
-    return [s.strip() for s in sql.split(";") if s.strip()]
+    """Split on ';' after dropping '--' comment lines (a ';' inside a comment broke 001)."""
+    body = "\n".join(l for l in sql.splitlines() if not l.lstrip().startswith("--"))
+    return [s.strip() for s in body.split(";") if s.strip()]
 
 
 def _ensure_table(cur) -> None:
@@ -40,8 +43,13 @@ def _applied(cur) -> set[str]:
 
 def run() -> list[str]:
     """Apply pending migrations. Returns the list applied this run."""
-    if not is_available():
-        print("[MIGRATE] MySQL not available; skipping")
+    # MySQL may still be starting when the panel boots: wait up to about 60 s before giving up
+    for attempt in range(20):
+        if is_available():
+            break
+        time.sleep(3)
+    else:
+        print("[MIGRATE] MySQL not available after 60 s; skipping (restart the website to retry)")
         return []
     if not MIGRATIONS_DIR.exists():
         print(f"[MIGRATE] WARNING: {MIGRATIONS_DIR} not found; schema changes are NOT applied "

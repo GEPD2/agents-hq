@@ -151,6 +151,16 @@ class ModelBody(BaseModel):
     name: str
 
 
+class WarmBody(BaseModel):
+    kind: str = "agent"
+    name: str
+    force: bool = False
+
+
+class StopBody(BaseModel):
+    kind: str = "agent"
+
+
 class AlertsBody(BaseModel):
     config: dict
 
@@ -257,15 +267,50 @@ async def test_alert():
 
 @router.get("/settings/models")
 async def get_models():
-    """Installed Ollama models plus the current choice for the agents and for agent_03 RAG."""
+    """Installed models (embedding-only ones marked), what is loaded, memory, and per-kind phase."""
     chosen = ollama_svc.chosen_models()
     try:
         models = ollama_svc.installed_models()
+        for m in models:
+            caps = ollama_svc.capabilities(m["name"])
+            m["capabilities"] = caps
+            m["selectable"] = not caps or "completion" in caps
+        loaded = ollama_svc.loaded()
         error = None
     except Exception as e:
-        models, error = [], f"Ollama not reachable: {e}"
-    return {"models": models, "agent_model": chosen.get("agent"), "rag_model": chosen.get("rag"),
+        models, loaded, error = [], [], f"Ollama not reachable: {e}"
+    return {"models": models, "loaded": loaded, "memory": ollama_svc.memory(),
+            "agent_model": chosen.get("agent"), "rag_model": chosen.get("rag"),
+            "phase": {k: ollama_svc.phase(k) for k in ("agent", "rag")},
             "default_agent_model": "qwen2.5:14b", "default_rag_model": "phi3:mini", "error": error}
+
+
+@router.post("/settings/models/warm")
+async def warm_model(body: WarmBody):
+    """Load the chosen model into memory (stays until Stop). Never called automatically."""
+    from services.security import rate_limiter
+    if not rate_limiter.allow("model_warm", limit=6, window=60):
+        raise HTTPException(status_code=429, detail="Too many warm-up requests, wait a minute")
+    try:
+        return ollama_svc.warm(body.kind, body.name.strip(), force=body.force)
+    except ValueError as e:
+        msg = str(e)
+        if msg.endswith("|fit"):
+            return JSONResponse({"detail": msg[:-4], "needs_force": True}, status_code=409)
+        raise HTTPException(status_code=400, detail=msg)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Ollama not reachable: {e}")
+
+
+@router.post("/settings/models/stop")
+async def stop_model(body: StopBody):
+    """Unload the model to free RAM/VRAM. Agents stay blocked until the next warm-up."""
+    try:
+        return ollama_svc.stop(body.kind)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Ollama not reachable: {e}")
 
 
 @router.post("/settings/models")

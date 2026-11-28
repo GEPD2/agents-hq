@@ -102,19 +102,18 @@ fresh-container baseline) and can be applied manually with
 **Dashboard KPI tiles** show a real time-series: a daily snapshot in `metrics_snapshots`
 drives each tile's value, day-over-day delta, and sparkline (served by `/api/metrics`).
 
-### Choose the LLM
+### Choose, warm up and stop the LLM
 
-Agents use whichever model you pick from the ones installed in your local Ollama (default
-`qwen2.5:14b`). Pick it in **Settings > LLM model**, or from the shell:
+Nothing is preloaded. In **Settings > LLM model** pick one of the models installed in your local Ollama
+and press **Warm up**: it is loaded into RAM/VRAM and stays there until you press **Stop**, which frees the
+memory. While the model is stopped, agent runs are refused with an `error` event (they never load a model
+by themselves). The card shows the memory available before you load and warns when a model will not fit.
+Set `GPU_VRAM_GB` in the root `.env` so the fit check counts your GPU memory.
 
 ```bash
-python3 setup_stack.py models                         # list installed models and the current choice
-python3 setup_stack.py models --set qwen3-30b-iq3:latest
-python3 setup_stack.py models --set phi3:mini --rag   # Agent-03 RAG answers (query.py)
+python3 setup_stack.py models                                    # installed models, choice, what is loaded
+python3 setup_stack.py models --set qwen3-30b-abliterated-iq3:latest   # choose only, does not load
 ```
-
-The choice is stored in `runtime/config/llm.json` and read on every run, so no restart is needed.
-`AGENT_MODEL` / `RAG_MODEL` in `.env` act as a fallback when nothing is chosen.
 
 ### Rotate the database passwords
 

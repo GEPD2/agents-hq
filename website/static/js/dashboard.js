@@ -4,7 +4,8 @@ const AGENT_NAMES = {
   "07": "Crypto", "08": "News Intel", "09": "Market Intel", "10": "Dark Web"
 };
 const AGENT_FILES = {
-  "01": "OSINT_", "02": "Recon_", "06": "RE_", "08": "INTEL_", "09": "MARKET_", "10": "DARKWEB_"
+  "01": "OSINT_", "02": "Recon_", "04": "MASTER_", "05": "REDTEAM_", "06": "RE_", "07": "CRYPTO_",
+  "08": "INTEL_", "09": "MARKET_", "10": "DARKWEB_"
 };
 
 let statusInterval = null;

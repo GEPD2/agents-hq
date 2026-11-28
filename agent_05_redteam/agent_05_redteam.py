@@ -38,7 +38,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from llm_config import agent_model
+from llm_config import require_loaded, call_options, CallGuard, NUM_CTX
+import react_guard
 import webhook_guard
 from event_log import logged_run, tee_stdout
 
@@ -259,7 +260,8 @@ TOOLS = {
 
 
 def dispatch_tool(name: str, inp: str, execute: bool) -> str:
-    name = name.strip().lower()
+    # FILE_WRITE, file-write, fileWrite ... all mean file_write (react_guard.canonical_tool)
+    name = react_guard.canonical_tool(name, list(TOOLS)) or name.strip().lower()
     if name not in TOOLS:
         return f"[ERROR] Unknown tool '{name}'. Available: {list(TOOLS.keys())}"
     if name in ("shell", "metasploit"):
@@ -274,14 +276,16 @@ def dispatch_tool(name: str, inp: str, execute: bool) -> str:
 def call_llm(messages: list, num_predict: int = 2048) -> str:
     import requests
     url     = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat"
+    _model = require_loaded("agent", AGENT_MODEL_DEFAULT)   # never loads; raises if stopped
     payload = {
-        "model":    agent_model(AGENT_MODEL_DEFAULT),
+        "model":    _model,
+        **call_options(_model),
         "messages": messages,
         "stream":   True,
         "options": {
             "temperature": 0.1,
             "num_predict": num_predict,
-            "num_ctx":     8192,
+            "num_ctx":     NUM_CTX,
             "top_p":       0.9,
             "stop":        ["\nOBSERVATION:", "[Wait", "[After"],
         }
@@ -297,7 +301,13 @@ def call_llm(messages: list, num_predict: int = 2048) -> str:
     in_think    = False
     think_shown = False
 
+    guard = CallGuard()
     for line in r.iter_lines():
+        try:
+            guard.check()   # total time limit + operator Stop
+        except RuntimeError:
+            r.close()      # dropping the connection makes Ollama stop generating
+            raise
         if not line:
             continue
         data        = json.loads(line)
@@ -379,29 +389,29 @@ Your task is to produce a comprehensive adversarial analysis of the provided tar
 
 Structure your response EXACTLY as follows:
 
-# # 1. Attack Surface Summary
+## 1. Attack Surface Summary
 List every exposed service, port, and entry point with a one-line risk note.
 
-# # 2. Vulnerability Assessment
+## 2. Vulnerability Assessment
 For each CVE or known weakness:
 - CVE ID + CVSS score
 - Exploitability (remote/local, auth required, complexity)
 - Impact if exploited
 
-# # 3. Attack Chain (Kill Chain)
+## 3. Attack Chain (Kill Chain)
 Step-by-step attack path from initial access to objective. Use numbered steps.
 Map each step to a MITRE ATT&CK technique ID (e.g. T1190, T1059.001).
 
-# # 4. Tool Recommendations
+## 4. Tool Recommendations
 For each attack step, the exact tool and command skeleton:
   searchsploit, metasploit module path, sqlmap flags, etc.
 
-# # 5. Risk Priority Matrix
+## 5. Risk Priority Matrix
 | Service | CVE | Severity | Ease | Priority |
 |---------|-----|----------|------|----------|
 (fill table)
 
-# # 6. Recommendations for Defender
+## 6. Recommendations for Defender
 Brief blue team mitigations for each identified risk.
 
 Be precise, technical, and actionable. Include real CVE IDs, real Metasploit module paths, real tool flags."""

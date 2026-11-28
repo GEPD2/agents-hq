@@ -43,7 +43,8 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from llm_config import agent_model
+import react_guard
+from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import webhook_guard
 from event_log import log_event, logged_run, tee_stdout
 from safe_write import write_report
@@ -790,6 +791,10 @@ TOOL_SCHEMA = [
 ]
 
 
+# Every name dispatch_tool() handles; parse_action() maps loose spellings onto these.
+TOOL_NAMES = ("hash_identify", "hash_crack", "tls_audit", "cert_fetch", "cert_analyze", "cert_chain", "entropy_check", "openssl_run", "rag_lookup", "rag_ingest", "file_write")
+
+
 def dispatch_tool(name: str, params: dict, wordlist: str = DEFAULT_WORDLIST) -> str:
     if name == "hash_identify":
         return tool_hash_identify(params.get("hash_value", ""))
@@ -828,16 +833,19 @@ def dispatch_tool(name: str, params: dict, wordlist: str = DEFAULT_WORDLIST) -> 
     elif name == "file_write":
         return tool_file_write(params.get("filename", "output.md"), params.get("content", ""))
     else:
-        return f"[DISPATCH] Unknown tool: {name}"
+        return react_guard.unknown_tool(name, TOOL_NAMES)
 
 
 # OLLAMA CALL
 def ollama_call(messages: list[dict], stream: bool = True) -> str:
     import urllib.request
+    _model = require_loaded("agent", AGENT_MODEL_DEFAULT)   # never loads; raises if stopped
     payload = json.dumps({
-        "model":    agent_model(AGENT_MODEL_DEFAULT),
+        "model":    _model,
+        **call_options(_model),
         "messages": messages,
         "stream":   stream,
+        "options":  {"stop": react_guard.STOP, **GEN_OPTIONS},
     }).encode()
     req = urllib.request.Request(
         f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat",
@@ -845,8 +853,10 @@ def ollama_call(messages: list[dict], stream: bool = True) -> str:
     )
     full_text = ""
     try:
+        guard = CallGuard()
         with urllib.request.urlopen(req, timeout=180) as resp:
             for raw_line in resp:
+                guard.check()   # total time limit + operator Stop; raising closes the stream
                 line = raw_line.decode().strip()
                 if not line:
                     continue
@@ -917,25 +927,8 @@ Rules:
 
 
 def parse_action(text: str) -> tuple[str | None, dict | None]:
-    """Extract ACTION and PARAMS from LLM output."""
-    action_match = re.search(r"ACTION:\s*(\w+)", text, re.IGNORECASE)
-    params_match  = re.search(r"PARAMS:\s*(\{.*?\})", text, re.DOTALL | re.IGNORECASE)
-
-    if not action_match:
-        return None, None
-
-    tool_name = action_match.group(1).strip()
-    params = {}
-    if params_match:
-        try:
-            params = json.loads(params_match.group(1))
-        except json.JSONDecodeError:
-            # Try to extract key:value pairs manually
-            raw = params_match.group(1)
-            for m in re.finditer(r'"(\w+)"\s*:\s*"([^"]*)"', raw):
-                params[m.group(1)] = m.group(2)
-
-    return tool_name, params
+    """ACTION + PARAMS from LLM output; the tool name is matched case- and separator-insensitively."""
+    return react_guard.parse_action(text, TOOL_NAMES)
 
 
 @logged_run(AGENT_ID, target_arg="target")
@@ -956,16 +949,23 @@ def react_loop(target: str, mode: str, wordlist: str) -> str:
     action_history: list[str] = []
     final_output  = ""
 
+    report_done, nudged = False, False
+
     while iteration < MAX_ITERATIONS:
         iteration += 1
         cprint(C_PHASE, f"\nIteration {iteration}/{MAX_ITERATIONS} ")
         cprint(C_THINK, "  [LLM] Thinking...")
 
-        response = ollama_call(messages, stream=True)
+        response = react_guard.first_step(ollama_call(messages, stream=True))
         messages.append({"role": "assistant", "content": response})
 
         # Check for FINAL
-        if "FINAL:" in response:
+        if react_guard.is_final(response) and not report_done and not nudged:
+            nudged = True
+            cprint(C_WARN, "  [GUARD] FINAL before any report: asking for file_write")
+            messages.append({"role": "user", "content": react_guard.NUDGE})
+            continue
+        if react_guard.is_final(response):
             final_match = re.search(r"FINAL:\s*(.*)", response, re.DOTALL)
             if final_match:
                 final_output = final_match.group(1).strip()
@@ -989,6 +989,7 @@ def react_loop(target: str, mode: str, wordlist: str) -> str:
             action_history.append(action_key)
             cprint(C_TOOL, f"\n  → Calling: {tool_name}({params})")
             observation = dispatch_tool(tool_name, params, wordlist)
+            report_done = report_done or react_guard.report_written(tool_name, observation)
 
         cprint(C_OBS, f"\n  [OBS] {observation[:500]}{'...' if len(observation) > 500 else ''}")
         messages.append({"role": "user", "content": f"OBSERVATION: {observation}"})

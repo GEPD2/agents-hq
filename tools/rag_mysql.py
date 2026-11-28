@@ -38,6 +38,14 @@ def _conn():
     )
 
 
+def _day(ts) -> str:
+    """YYYY-MM-DD of a stored document, or 'unknown date'."""
+    try:
+        return ts.strftime("%Y-%m-%d")
+    except AttributeError:
+        return str(ts)[:10] if ts else "unknown date"
+
+
 def rag_lookup(query: str, n_results: int = 3) -> str:
     """Keyword fulltext search across all documents. Returns formatted context or 'new intelligence'."""
     if not _HAS_PYMYSQL:
@@ -46,7 +54,7 @@ def rag_lookup(query: str, n_results: int = 3) -> str:
         with _conn() as c:
             with c.cursor() as cur:
                 cur.execute("""
-                    SELECT content, source
+                    SELECT content, source, doc_timestamp
                     FROM documents
                     WHERE MATCH(content) AGAINST (%s IN BOOLEAN MODE)
                     ORDER BY MATCH(content) AGAINST (%s IN BOOLEAN MODE) DESC
@@ -55,7 +63,10 @@ def rag_lookup(query: str, n_results: int = 3) -> str:
                 rows = cur.fetchall()
         if not rows:
             return "[RAG_LOOKUP] Not in knowledge base - new intelligence."
-        snippets = [f"[{r['source']}]\n{r['content'][:600]}" for r in rows]
+        # The stored date marks these as earlier knowledge, so the model does not report an old victim or
+        # incident as today's (lab audit 2026-11-28).
+        snippets = [f"[{r['source']}, stored {_day(r.get('doc_timestamp'))}: earlier knowledge, not today's items]\n"
+                    f"{r['content'][:600]}" for r in rows]
         return "[RAG_LOOKUP] Known context:\n" + "\n---\n".join(snippets)
     except Exception as e:
         return f"[RAG_LOOKUP] Error: {e}"
@@ -96,6 +107,7 @@ def rag_ingest_threat_actor(name: str, data: str) -> str:
     if not _HAS_PYMYSQL:
         return "[UPDATE_TA] Error: pymysql not installed"
     try:
+        name = name.strip().upper()   # one spelling per group (existing rows are upper case)
         actor_id = "ta_" + re.sub(r'[^a-z0-9]', '_', name.lower().strip())
         ts = datetime.utcnow()
         content = f"# Threat Actor Profile: {name}\nLast updated: {ts.strftime('%Y-%m-%d %H:%M UTC')}\n\n{data.strip()}"

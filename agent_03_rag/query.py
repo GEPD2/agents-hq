@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from rag_mysql import _conn  # noqa: E402
-from llm_config import rag_model  # noqa: E402
+from llm_config import rag_model, loaded_models, call_options, NUM_CTX  # noqa: E402
 
 # Config
 OLLAMA_HOST     = "localhost"
@@ -118,13 +118,24 @@ def build_prompt(query, chunks):
 
 def query_llm(prompt, model, stream=True):
     url = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/generate"
+    try:
+        loaded = loaded_models()
+    except Exception as e:
+        print(f"[ERROR] Ollama not reachable at {OLLAMA_HOST}:{OLLAMA_PORT}: {e}")
+        sys.exit(1)
+    if model not in loaded:
+        # never load a model from here: the operator warms it up in Settings > LLM model
+        print(f"[ERROR] Model {model} is stopped: warm it up in Settings > LLM model")
+        sys.exit(1)
     payload = {
         "model":  model,
+        **call_options(model),
         "system": SYSTEM_PROMPT,
         "prompt": prompt,
         "stream": stream,
         "options": {
             "num_predict": MAX_TOKENS,
+            "num_ctx": NUM_CTX,       # same window as the agents (no reload)
             "temperature": 0.1,
             "top_p": 0.9
         }

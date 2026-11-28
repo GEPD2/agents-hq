@@ -55,8 +55,13 @@ def _rotate(path: Path, limit: int) -> None:
         pass
 
 
+_last_report: dict[str, str] = {}   # agent -> report written during the current run (for run_end)
+
+
 def log_event(agent: str, event: str, status: str = "ok", target=None, report=None, detail=None) -> None:
     """Append one event line. Never raises: logging must not break an agent run."""
+    if event == "report_written" and report:
+        _last_report[str(agent)] = Path(str(report)).name
     try:
         if event not in EVENTS:
             event = "error"
@@ -87,6 +92,15 @@ def log_event(agent: str, event: str, status: str = "ok", target=None, report=No
         pass
 
 
+LLM_INTERRUPTIONS = ("is stopped", "stopped by the operator", "LLM reply exceeded",
+                     "Ollama call failed", "Ollama not reachable", "Ollama unreachable")
+
+
+def is_llm_interruption(e: BaseException) -> bool:
+    """RuntimeErrors raised by tools/llm_config.py and the agents' LLM calls."""
+    return isinstance(e, RuntimeError) and any(m in str(e) for m in LLM_INTERRUPTIONS)
+
+
 def logged_run(agent_id: str, target_arg: str | None = None):
     """Decorator: log run_start / run_end / error around an agent's main pipeline."""
     def wrap(fn):
@@ -102,13 +116,24 @@ def logged_run(agent_id: str, target_arg: str | None = None):
                     target = sig.bind_partial(*args, **kwargs).arguments.get(target_arg)
                 except TypeError:
                     target = None
+            _last_report.pop(agent_id, None)
             log_event(agent_id, "run_start", target=target)
             try:
                 result = fn(*args, **kwargs)
+            except RuntimeError as e:
+                if not is_llm_interruption(e):
+                    log_event(agent_id, "error", "failed", target=target, detail=str(e))
+                    raise
+                # model stopped, Stop pressed mid-run, reply over its time limit, Ollama down:
+                # an expected end of the run, recorded like Agent-10 does, without a traceback
+                log_event(agent_id, "error", "failed", target=target, detail=str(e))
+                log_event(agent_id, "run_end", "partial", target=target,
+                          report=_last_report.pop(agent_id, None), detail=f"LLM: {e}")
+                return f"[Agent-{agent_id}] run ended without the LLM: {e}"
             except Exception as e:
                 log_event(agent_id, "error", "failed", target=target, detail=str(e))
                 raise
-            log_event(agent_id, "run_end", target=target)
+            log_event(agent_id, "run_end", target=target, report=_last_report.pop(agent_id, None))
             return result
         return inner
     return wrap

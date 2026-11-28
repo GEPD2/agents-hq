@@ -40,12 +40,18 @@ import xml.etree.ElementTree as ET
 import email.utils
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from llm_config import agent_model
+import react_guard
+import report_builder
+import replay
+from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import webhook_guard
 from safe_write import write_report
 from event_log import log_event, logged_run, tee_stdout
 
 AGENT_ID = "09"
+PRIORITY_COUNTS: dict = {}   # tier counts of the current run, written into the report
+LAST_REPORT: Path | None = None
+CURRENT_ITEMS: list = []     # scored items of the current run, listed in the report by code
 _TICKER_RE = re.compile(r"^[A-Z0-9.\-^=]{1,12}$")
 
 # Config
@@ -149,9 +155,12 @@ FINANCE_RSS_FEEDS = {
 FINANCE_SCORE_RULES = [
     (100, ["cybersecurity incident", "material cybersecurity", "data breach disclosed",
            "sec 8-k cyber", "ransomware attack confirmed", "systems compromised"]),
-    (85,  ["ransomware", "data breach", "cyberattack", "unauthorized access",
-           "crypto exchange hacked", "defi exploit", "smart contract exploit",
-           "funds stolen", "million drained", "hack"]),
+    # CRITICAL only for wording that reports an incident that happened; a bare keyword ("hack" matched
+    # "hacker", "hacking", "hack response") made news commentary CRITICAL (lab result-011)
+    (85,  ["crypto exchange hacked", "defi exploit", "smart contract exploit", "funds stolen",
+           "million drained", "hit by ransomware", "ransomware attack on", "suffered a data breach",
+           "confirms data breach", "discloses cyberattack", "was hacked"]),
+    (65,  ["ransomware", "data breach", "cyberattack", "unauthorized access", "hacked", "hackers", "hack "]),
     (70,  ["insider trading", "sec investigation", "market manipulation",
            "business email compromise", "bec fraud", "wire fraud",
            "crypto theft", "north korea", "lazarus group", "sanctions"]),
@@ -296,7 +305,9 @@ def collect_yahoo_ohlcv(ticker: str) -> dict | None:
             return None
 
         current    = meta.get("regularMarketPrice") or closes[-1]
-        prev_close = meta.get("chartPreviousClose") or closes[-2]
+        # previous trading day's close: chartPreviousClose is the close before the 3-month range,
+        # which turned a quarter's move into a "daily drop" (NVDA -29.9% instead of -3.9%)
+        prev_close = closes[-2]
         chg_pct    = (current - prev_close) / prev_close * 100.0 if prev_close else 0.0
 
         avg_vol_30 = sum(volumes[-30:]) / min(30, len(volumes)) if volumes else 1
@@ -368,13 +379,24 @@ def collect_all_ohlcv(watchlist: list[str]) -> list[dict]:
     return results
 
 
+def rsi_label(rsi: float) -> str:
+    """Conventional RSI reading: the model called RSI 38-39 "oversold" (lab result-012)."""
+    return "oversold" if rsi < 30 else "overbought" if rsi > 70 else "neutral"
+
+
+def move_label(chg_pct: float) -> str:
+    """Size of a daily move in words, so -1.25% is not described as a "significant decline"."""
+    a = abs(chg_pct)
+    return "small move" if a < 5 else "large move" if a < 10 else "very large move"
+
+
 def ohlcv_to_intel_items(ohlcv_data: list[dict]) -> list[dict]:
     items = []
     for d in ohlcv_data:
         direction = "▼" if d["chg_pct"] < 0 else "▲"
         summary = (
-            f"Price: ${d['current']} ({direction}{abs(d['chg_pct']):.2f}%) | "
-            f"Vol ratio: {d['vol_ratio']:.1f}x | RSI: {d['rsi']:.0f} | "
+            f"Price: ${d['current']} ({direction}{abs(d['chg_pct']):.2f}%, {move_label(d['chg_pct'])}) | "
+            f"Vol ratio: {d['vol_ratio']:.1f}x | RSI: {d['rsi']:.0f} ({rsi_label(d['rsi'])}) | "
             f"MACD: {d['macd']['macd']:.4f} (hist: {d['macd']['histogram']:.4f}) | "
             f"BB %B: {d['bb']['pct_b']:.0f} (bw: {d['bb']['bandwidth']:.1f}%) | "
             f"Signal: {d['top_signal']}"
@@ -422,19 +444,13 @@ def collect_sec_8k(lookback_days: int = 7) -> list[dict]:
 
             for hit in hits[:8]:
                 src    = hit.get("_source", {})
-                entity = src.get("entity_name", "Unknown").strip()
+                entity, cik, link = _sec_filing(hit)
                 filed  = src.get("file_date", "")
                 period = src.get("period_of_report", "")
-                eid    = src.get("entity_id", "")
-                key    = f"{entity}:{filed}"
+                key    = f"{entity}:{filed}:{src.get('adsh', '')}"
                 if key in seen:
                     continue
                 seen.add(key)
-                link = (
-                    f"https://www.sec.gov/cgi-bin/browse-edgar"
-                    f"?action=getcompany&CIK={eid}&type=8-K&owner=include&count=5"
-                    if eid else "https://efts.sec.gov/LATEST/search-index"
-                )
                 items.append({
                     "title":   f"[SEC 8-K] {entity} - {term.strip(chr(34))}",
                     "url":     link,
@@ -442,13 +458,49 @@ def collect_sec_8k(lookback_days: int = 7) -> list[dict]:
                     "source":  "SEC EDGAR",
                     "date":    filed,
                     "track":   "sec",
-                    "score":   100,
+                    "score":   _sec_score(term, entity),
                     "entity":  entity,
+                    "cik":     cik,
                 })
-        except Exception:
-            pass
+        except Exception as e:
+            log_event(AGENT_ID, "error", "failed", detail=f"SEC EDGAR search {term}: {e}")
 
     return items
+
+
+# A keyword hit is not an incident: "material cybersecurity" is the Item 1.05 wording, the rest also match risk
+# boilerplate. Trusts, funds and lease vehicles file 8-Ks with the same words and have no operations to breach.
+_SEC_TERM_SCORE = {"material cybersecurity": 100, "cybersecurity incident": 85, "ransomware": 70,
+                   "data breach": 65, "unauthorized access": 60}
+_NON_OPERATING = re.compile(r"\b(TRUST|FUND|FUNDS|ETF|LEASE|LEASING|RECEIVABLES|AUTO LOAN|ACQUISITION CORP|"
+                            r"CAPITAL CORP|SECURITIZATION|PORTFOLIO|INCOME SHARES)\b", re.IGNORECASE)
+
+
+def _sec_score(term: str, entity: str) -> int:
+    score = _SEC_TERM_SCORE.get(term.strip('"').lower(), 60)
+    return min(score, 30) if _NON_OPERATING.search(entity or "") else score
+
+
+_CIK_TAIL = re.compile(r"\s*\(CIK\s*\d+\)\s*$")
+
+
+def _sec_filing(hit: dict) -> tuple[str, str, str]:
+    """Company name, CIK and filing link from an EDGAR full-text search hit. The API returns
+    display_names / ciks / adsh (not entity_name), and _id is "<adsh>:<document file>"."""
+    src = hit.get("_source", {}) or {}
+    names = src.get("display_names") or []
+    entity = _CIK_TAIL.sub("", names[0]).strip() if names else (src.get("entity_name") or "").strip()
+    ciks = src.get("ciks") or []
+    cik = str(int(ciks[0])) if ciks and str(ciks[0]).isdigit() else ""
+    adsh = (src.get("adsh") or "").strip()
+    if cik and adsh:
+        # the filing index lists the 8-K itself first; _id can point at an exhibit (lab result-010)
+        link = f"https://www.sec.gov/Archives/edgar/data/{cik}/{adsh.replace('-', '')}/{adsh}-index.htm"
+    elif cik:
+        link = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik}&type=8-K"
+    else:
+        link = "https://efts.sec.gov/LATEST/search-index"
+    return entity or "Unknown filer", cik, link
 
 
 # 1c. Financial RSS feeds
@@ -624,7 +676,7 @@ def collect_all(watchlist: list[str], lookback_days: int,
 # SCORING + DEDUPLICATION
 def score_item(item: dict) -> int:
     if item.get("track") == "sec":
-        return 100
+        return item.get("score", 100)   # set by _sec_score (keyword + filer); was overwritten with 100
     if item.get("track") == "ohlcv":
         return item.get("score", 15)
     text = (item.get("title", "") + " " + item.get("summary", "")).lower()
@@ -647,6 +699,7 @@ def deduplicate(items: list[dict]) -> list[dict]:
 
 def score_and_filter(items: list[dict],
                       max_items: int = MAX_ITEMS_FOR_LLM) -> list[dict]:
+    replay.save_fixture(AGENT_ID, items)
     deduped = deduplicate(items)
     for item in deduped:
         if item.get("track") != "ohlcv":
@@ -661,6 +714,8 @@ def score_and_filter(items: list[dict],
     cprint(C_PHASE,
            f"[FILTER] {len(deduped)} unique → top {len(result)} | "
            f"CRITICAL:{critical} HIGH:{high} MEDIUM:{medium} LOW:{low}")
+    PRIORITY_COUNTS.update(CRITICAL=critical, HIGH=high, MEDIUM=medium, LOW=low)
+    CURRENT_ITEMS[:] = result
     return result
 
 
@@ -704,10 +759,17 @@ def tool_rag_ingest(text: str, doc_id: str | None = None) -> str:
 def tool_file_write(filename: str, content: str) -> str:
     cprint(C_TOOL, f"  [FILE_WRITE] {filename}")
     try:
-        out_path = write_report(REPORTS_DIR, filename, content, "MARKET_")
+        out_path = write_report(REPORTS_DIR, filename, report_builder.compose(content, CURRENT_ITEMS, {
+            "agent": "Agent-" + AGENT_ID, "model": agent_model(AGENT_MODEL_DEFAULT),
+            "generated (UTC)": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            "items analysed": len(CURRENT_ITEMS),
+            "priority": " ".join(f"{k}={v}" for k, v in PRIORITY_COUNTS.items())}, PRIORITY_COUNTS),
+            "MARKET_", priority=PRIORITY_COUNTS)
     except ValueError as e:
         log_event(AGENT_ID, "error", "rejected", detail=f"file_write: {e}")
         return f"[FILE_WRITE] Refused: {e}"
+    global LAST_REPORT
+    LAST_REPORT = out_path
     log_event(AGENT_ID, "report_written", report=out_path)
     return f"[FILE_WRITE] Written: {out_path}"
 
@@ -739,7 +801,13 @@ TOOL_SCHEMA = [
     },
 ]
 
+# Every name dispatch_tool() handles; parse_action() maps loose spellings onto these.
+TOOL_NAMES = ("price_check", "rag_lookup", "rag_ingest", "file_write")
+
+
 def dispatch_tool(name: str, params: dict) -> str:
+    if replay.ACTIVE and name in replay.SIDE_EFFECT_TOOLS:
+        return replay.skipped(name)
     if name == "price_check":
         return tool_price_check(params.get("ticker", ""))
     elif name == "rag_lookup":
@@ -749,15 +817,18 @@ def dispatch_tool(name: str, params: dict) -> str:
     elif name == "file_write":
         return tool_file_write(params.get("filename", "market.md"),
                                params.get("content", ""))
-    return f"[DISPATCH] Unknown tool: {name}"
+    return react_guard.unknown_tool(name, TOOL_NAMES)
 
 
 # OLLAMA CALL
 def ollama_call(messages: list[dict], stream: bool = True) -> str:
+    _model = require_loaded("agent", AGENT_MODEL_DEFAULT)   # never loads; raises if stopped
     payload = json.dumps({
-        "model":    agent_model(AGENT_MODEL_DEFAULT),
+        "model":    _model,
+        **call_options(_model),
         "messages": messages,
         "stream":   stream,
+        "options":  {"stop": react_guard.STOP, **GEN_OPTIONS},
     }).encode()
     req = urllib.request.Request(
         f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat",
@@ -765,8 +836,10 @@ def ollama_call(messages: list[dict], stream: bool = True) -> str:
     )
     full_text = ""
     try:
+        guard = CallGuard()
         with urllib.request.urlopen(req, timeout=240) as resp:
             for raw_line in resp:
+                guard.check()   # total time limit + operator Stop; raising closes the stream
                 line = raw_line.decode().strip()
                 if not line:
                     continue
@@ -821,7 +894,12 @@ def build_system_prompt(watchlist: list[str], lookback_days: int,
         f"  {sector.upper():15s}: {', '.join(tickers)}"
         for sector, tickers in WATCHLIST_BY_SECTOR.items()
     )
-    return f"""You are Agent-09 - the market intelligence analyst for the AGENTS-HQ security platform.
+    counts_line = report_builder.counts_instruction(PRIORITY_COUNTS)
+    report_instructions = report_builder.ANALYSIS_INSTRUCTIONS.format(
+        title="AGENTS-HQ Market Intel Brief", ts=ts, extra='  ## Market and Threat Context  price or volume signals tied to security events, SEC filings\n')
+    return f"""Current date and time: {ts}. The items below were collected live today from real sources; treat them as current, real intelligence, never as hypothetical or future events.
+
+You are Agent-09 - the market intelligence analyst for the AGENTS-HQ security platform.
 
 Run timestamp : {ts}
 Lookback      : {lookback_days} day(s)
@@ -853,55 +931,49 @@ Analysis workflow:
 
 Threat-nexus interpretation guide:
   PRICE_DROP_10 / PRICE_DROP_15 - Possible undisclosed breach, ransomware, or regulatory action.
-    → Recommend Agent-01 OSINT sweep on company domain; Agent-02 CVE recon on their tech stack.
+    → Recommend Agent-01 passive OSINT sweep on the company domain.
   VOL_SPIKE_5X on defense/big-tech - Insider trading, M&A leak, or nation-state intelligence.
     → Flag for Agent-05 red team targeting context update.
-  SEC 8-K CYBER - Confirmed material breach. Company is a live incident site.
-    → Recommend Agent-02 full CVE/exploit scan on disclosed vendor/product.
+  SEC 8-K CYBER - The filing mentions a cyber term (keyword match, see rule 2b).
+    → Recommend Agent-01 OSINT on the company; cross-reference any named product CVE with Agent-08.
   RSI_EXTREME (<25) - Company in financial distress → elevated insider threat and social engineering risk.
   MACD_BEARISH on cybersecurity stocks (CRWD, PANW, ZS) - Sector sell-off; possible regulatory
     event or major breach eroding confidence. Cross-reference with Agent-08 recent advisories.
   Crypto DeFi exploits - Extract blockchain addresses and amounts; forward IOCs to Agent-06.
   M&A announcement - Attack surface changing. Target + acquirer stacks merge → new vuln window.
 
-Report structure to produce:
-  # AGENTS-HQ Market Intel Brief - {ts}
-  # # Run Metadata
-  # # CRITICAL - SEC Cybersecurity Disclosures & Major Price Events
-  # # HIGH - Anomalous Market Signals (Volume Spikes, Large Drops)
-  # # Technical Analysis Summary (RSI / MACD / Bollinger Bands)
-  # # Financially Motivated Threat Actor Context
-  # # M&A Activity & Attack Surface Changes
-  # # Crypto / DeFi Exploits & Ransomware Payments
-  # # Platform Recommendations (specific Agent-01/02/05/06 action items)
+{report_instructions}
+{counts_line}
 
 Rules:
   1. Do not repeat a tool call with identical parameters.
-  2. All CRITICAL items must appear in the report.
+  2. Discuss every CRITICAL item in Key Findings (the item list itself is added by the platform).
+  2c. Use the labels in the item text: RSI is oversold only below 30 and overbought only above 70 (else
+      neutral); a daily move under 5% is small, never "significant" or "sharp".
+  2e. rag_lookup finding nothing means the knowledge base has no notes yet, not that the company is new.
+  2f. No investment advice (buy, sell, hold, "defensive strategies"): every recommendation is a platform
+      action that names an agent (Agent-01/02/05/06/08/10) and its target.
+  2g. Quote figures exactly as the items give them (percent change, RSI); never round or estimate.
+  2d. Recommendations for an 8-K filing go to Agent-01 (OSINT on the company), never to Agent-02 (it
+      scans networks you are authorised to test, not public companies).
+  2b. An SEC 8-K item is a full-text keyword match, not a confirmed incident: write that the filing
+      mentions the term, never that a company is "under investigation" or "breached" unless the item says so.
   3. Platform Recommendations must name the specific agent and target:
-     "Run Agent-01 against <domain>", "Forward <ticker> 8-K to Agent-02".
+     "Run Agent-01 against <domain>", "Forward <ticker> 8-K to Agent-01".
+  2h. Agent-02 and Agent-05 act only on targets the operator is authorised to test (own assets); never recommend them against a company, victim or filer named in the items.
   4. Report filename: MARKET_{ts.replace('-','').replace(':','').replace(' ','_')[:15]}.md
 """
 
 
 def parse_action(text: str) -> tuple[str | None, dict | None]:
-    action_m = re.search(r"ACTION:\s*(\w+)", text, re.IGNORECASE)
-    params_m = re.search(r"PARAMS:\s*(\{.*?\})", text, re.DOTALL | re.IGNORECASE)
-    if not action_m:
-        return None, None
-    tool_name = action_m.group(1).strip()
-    params    = {}
-    if params_m:
-        try:
-            params = json.loads(params_m.group(1))
-        except json.JSONDecodeError:
-            for m in re.finditer(r'"(\w+)"\s*:\s*"([^"]*)"', params_m.group(1)):
-                params[m.group(1)] = m.group(2)
-    return tool_name, params
+    """ACTION + PARAMS from LLM output; the tool name is matched case- and separator-insensitively."""
+    return react_guard.parse_action(text, TOOL_NAMES)
 
 
 def analyze_with_llm(scored_items: list[dict], watchlist: list[str],
                       lookback_days: int) -> str:
+    global LAST_REPORT
+    LAST_REPORT = None   # this run's report only (fill_summary must never touch an older one)
     cprint(C_PHASE, "\n[PHASE 2] LLM analysis...")
     ts        = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     formatted = _format_items_for_llm(scored_items)
@@ -920,15 +992,25 @@ def analyze_with_llm(scored_items: list[dict], watchlist: list[str],
     action_history = []
     final_output   = ""
 
+    report_done, nudged = False, False
+
     while iteration < MAX_ITERATIONS:
         iteration += 1
+        if react_guard.near_limit(iteration, MAX_ITERATIONS, report_done):
+            cprint(C_WARN, "  [GUARD] two steps left without a report: asking for file_write")
+            messages.append({"role": "user", "content": react_guard.WRITE_NOW})
         cprint(C_PHASE, f"\nIteration {iteration}/{MAX_ITERATIONS} ")
         cprint(C_THINK, "  [LLM] Analyzing...")
 
-        response = ollama_call(messages, stream=True)
+        response = react_guard.first_step(ollama_call(messages, stream=True))
         messages.append({"role": "assistant", "content": response})
 
-        if "FINAL:" in response:
+        if react_guard.is_final(response) and not report_done and not nudged:
+            nudged = True
+            cprint(C_WARN, "  [GUARD] FINAL before any report: asking for file_write")
+            messages.append({"role": "user", "content": react_guard.NUDGE})
+            continue
+        if react_guard.is_final(response):
             fm = re.search(r"FINAL:\s*(.*)", response, re.DOTALL)
             if fm:
                 final_output = fm.group(1).strip()
@@ -953,6 +1035,7 @@ def analyze_with_llm(scored_items: list[dict], watchlist: list[str],
             action_history.append(action_key)
             cprint(C_TOOL, f"\n  → {tool_name}({params})")
             observation = dispatch_tool(tool_name, params)
+            report_done = report_done or react_guard.report_written(tool_name, observation)
 
         cprint(C_OBS, f"\n  [OBS] {observation[:400]}{'...' if len(observation) > 400 else ''}")
         messages.append({"role": "user", "content": f"OBSERVATION: {observation}"})
@@ -960,6 +1043,14 @@ def analyze_with_llm(scored_items: list[dict], watchlist: list[str],
     else:
         cprint(C_WARN, "\n[!] Max iterations reached.")
         final_output = "[Agent-09] Analysis complete. See reports/ for MARKET_*.md output."
+
+    # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes
+    if final_output and not final_output.startswith("[Agent-"):
+        if LAST_REPORT is not None:
+            report_builder.fill_summary(LAST_REPORT, final_output)
+        elif CURRENT_ITEMS:
+            tool_file_write(f"MARKET_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_auto.md",
+                            f"# AGENTS-HQ Market Intel Brief - {ts}\n\n## Executive Summary\n\n{final_output}\n")
 
     return final_output
 
@@ -1102,6 +1193,19 @@ def start_webhook_server():
 
 
 # ENTRY POINT
+
+def run_replay(path: str) -> None:
+    """Analysis + report on a saved fixture (tools/replay.py): same input every time, no side effects."""
+    global REPORTS_DIR
+    fx = replay.start(path)
+    REPORTS_DIR = replay.REPLAY_DIR
+    cprint(C_HEAD, f"[REPLAY] {replay.SOURCE}: {len(fx['items'])} raw items")
+    load_watchlist()
+    scored = score_and_filter(fx["items"])
+    analyze_with_llm(scored, DEFAULT_WATCHLIST, int(fx.get("meta", {}).get("lookback_days") or DEFAULT_LOOKBACK_DAYS))
+    replay.write_sidecar(LAST_REPORT, CURRENT_ITEMS)
+    print(f"[REPLAY] report: {LAST_REPORT}")
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(
@@ -1115,8 +1219,13 @@ def main():
                         help="Comma-separated tracks: ohlcv,sec,finance,crypto")
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--n8n-server",  action="store_true")
+    parser.add_argument("--replay", metavar="FIXTURE", help="analyse a saved fixture (reports/fixtures/), no side effects")
     args = parser.parse_args()
     tee_stdout(AGENT_ID)
+
+    if args.replay:
+        run_replay(args.replay)
+        return
 
     if args.n8n_server:
         start_webhook_server()

@@ -37,3 +37,14 @@ def test_no_docker_socket_and_no_default_db_password():
     text = (ROOT / "docker-compose.yml").read_text()
     assert "docker.sock" not in text
     assert "MYSQL_PASSWORD:-" not in text and "MYSQL_ROOT_PASSWORD:-" not in text
+
+
+def test_website_waits_for_healthy_mysql():
+    dep = SERVICES["website"]["depends_on"]
+    assert isinstance(dep, dict) and dep.get("mysql", {}).get("condition") == "service_healthy", \
+        "migrations run once at startup: the website must wait for a healthy MySQL"
+
+
+def test_website_healthcheck_does_not_need_wget():
+    test = " ".join(SERVICES["website"]["healthcheck"]["test"])
+    assert "wget" not in test and "curl" not in test, "python:3.12-slim has neither wget nor curl"

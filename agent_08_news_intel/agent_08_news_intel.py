@@ -39,12 +39,18 @@ import xml.etree.ElementTree as ET
 import email.utils
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from llm_config import agent_model
+import react_guard
+import report_builder
+import replay
+from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import webhook_guard
 from safe_write import write_report
 from event_log import log_event, logged_run, tee_stdout
 
 AGENT_ID = "08"
+PRIORITY_COUNTS: dict = {}   # tier counts of the current run, written into the report
+LAST_REPORT: Path | None = None
+CURRENT_ITEMS: list = []     # scored items of the current run, listed in the report by code
 
 # Config
 OLLAMA_HOST           = "localhost"
@@ -536,6 +542,7 @@ def deduplicate(items: list[dict]) -> list[dict]:
 
 def score_and_filter(items: list[dict], max_items: int = MAX_ITEMS_FOR_LLM) -> list[dict]:
     """Score, deduplicate, and filter to top N most relevant items."""
+    replay.save_fixture(AGENT_ID, items)
     deduped = deduplicate(items)
     for item in deduped:
         item["score"] = score_item(item)
@@ -551,6 +558,8 @@ def score_and_filter(items: list[dict], max_items: int = MAX_ITEMS_FOR_LLM) -> l
     cprint(C_PHASE,
            f"[FILTER] {len(deduped)} unique → top {len(result)} | "
            f"CRITICAL:{critical} HIGH:{high} MEDIUM:{medium} LOW:{low}")
+    PRIORITY_COUNTS.update(CRITICAL=critical, HIGH=high, MEDIUM=medium, LOW=low)
+    CURRENT_ITEMS[:] = result
     return result
 
 
@@ -597,10 +606,17 @@ def tool_rag_ingest(text: str, doc_id: str | None = None) -> str:
 def tool_file_write(filename: str, content: str) -> str:
     cprint(C_TOOL, f"  [FILE_WRITE] {filename}")
     try:
-        out_path = write_report(REPORTS_DIR, filename, content, "INTEL_")
+        out_path = write_report(REPORTS_DIR, filename, report_builder.compose(content, CURRENT_ITEMS, {
+            "agent": "Agent-" + AGENT_ID, "model": agent_model(AGENT_MODEL_DEFAULT),
+            "generated (UTC)": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            "items analysed": len(CURRENT_ITEMS),
+            "priority": " ".join(f"{k}={v}" for k, v in PRIORITY_COUNTS.items())}, PRIORITY_COUNTS),
+            "INTEL_", priority=PRIORITY_COUNTS)
     except ValueError as e:
         log_event(AGENT_ID, "error", "rejected", detail=f"file_write: {e}")
         return f"[FILE_WRITE] Refused: {e}"
+    global LAST_REPORT
+    LAST_REPORT = out_path
     log_event(AGENT_ID, "report_written", report=out_path)
     return f"[FILE_WRITE] Written: {out_path}"
 
@@ -636,7 +652,13 @@ TOOL_SCHEMA = [
 ]
 
 
+# Every name dispatch_tool() handles; parse_action() maps loose spellings onto these.
+TOOL_NAMES = ("rag_lookup", "extract_iocs", "rag_ingest", "file_write")
+
+
 def dispatch_tool(name: str, params: dict) -> str:
+    if replay.ACTIVE and name in replay.SIDE_EFFECT_TOOLS:
+        return replay.skipped(name)
     if name == "rag_lookup":
         return tool_rag_lookup(params.get("query", ""))
     elif name == "extract_iocs":
@@ -645,15 +667,18 @@ def dispatch_tool(name: str, params: dict) -> str:
         return tool_rag_ingest(params.get("text", ""), params.get("doc_id"))
     elif name == "file_write":
         return tool_file_write(params.get("filename", "intel.md"), params.get("content", ""))
-    return f"[DISPATCH] Unknown tool: {name}"
+    return react_guard.unknown_tool(name, TOOL_NAMES)
 
 
 # OLLAMA CALL
 def ollama_call(messages: list[dict], stream: bool = True) -> str:
+    _model = require_loaded("agent", AGENT_MODEL_DEFAULT)   # never loads; raises if stopped
     payload = json.dumps({
-        "model":    agent_model(AGENT_MODEL_DEFAULT),
+        "model":    _model,
+        **call_options(_model),
         "messages": messages,
         "stream":   stream,
+        "options":  {"stop": react_guard.STOP, **GEN_OPTIONS},
     }).encode()
     req = urllib.request.Request(
         f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat",
@@ -661,8 +686,10 @@ def ollama_call(messages: list[dict], stream: bool = True) -> str:
     )
     full_text = ""
     try:
+        guard = CallGuard()
         with urllib.request.urlopen(req, timeout=240) as resp:
             for raw_line in resp:
+                guard.check()   # total time limit + operator Stop; raising closes the stream
                 line = raw_line.decode().strip()
                 if not line:
                     continue
@@ -713,7 +740,12 @@ def build_system_prompt(lookback_hours: int, item_count: int, ts: str) -> str:
         f"  {t['name']}({', '.join(t['parameters'].keys())}) - {t['description']}"
         for t in TOOL_SCHEMA
     )
-    return f"""You are Agent-08 - the threat intelligence analyst for the AGENTS-HQ security platform.
+    counts_line = report_builder.counts_instruction(PRIORITY_COUNTS)
+    report_instructions = report_builder.ANALYSIS_INSTRUCTIONS.format(
+        title="AGENTS-HQ Intelligence Brief", ts=ts, extra='  ## Threat Actor Activity     actors, campaigns and advisories behind the CRITICAL / HIGH items\n')
+    return f"""Current date and time: {ts}. The items below were collected live today from real sources; treat them as current, real intelligence, never as hypothetical or future events.
+
+You are Agent-08 - the threat intelligence analyst for the AGENTS-HQ security platform.
 
 Run timestamp : {ts}
 Lookback      : last {lookback_hours} hours
@@ -739,45 +771,28 @@ Your analysis workflow:
   4. Call rag_ingest with the complete brief (so other agents can access it).
   5. Call file_write with the full structured report.
 
-Report structure to produce:
-  # AGENTS-HQ Intelligence Brief - {ts}
-  # # Run Metadata
-  # # CRITICAL - Actively Exploited / Emergency Advisories
-  # # HIGH - Critical Vulnerabilities & Active Campaigns
-  # # Threat Actor Activity (OTX + vendor reports)
-  # # Government & Agency Advisories
-  # # Geopolitical Context (conflicts → nation-state cyber activity)
-  # # Notable Patent Filings
-  # # IOCs Extracted
-  # # Platform Recommendations (what Agent-02/05/06 should act on)
+{report_instructions}
+{counts_line}
 
 Rules:
   1. Do not repeat a tool call with identical parameters.
-  2. CRITICAL items must all appear in the report, even if the KB already has them.
+  2. Discuss every CRITICAL item in Key Findings (the item list itself is added by the platform).
   3. Patents section: note assignee, filing date, and why it matters offensively or defensively.
   4. Geopolitical items: explain the cyber nexus - why does this conflict event matter for threat actors?
-  5. Platform Recommendations should be specific: "Run Agent-02 against X", "Forward hash Y to Agent-06".
+  5. Platform Recommendations should be specific: "Run Agent-01 against <domain>", "Forward hash Y to Agent-06".
+  5b. Agent-02 and Agent-05 act only on targets the operator is authorised to test (own assets); never recommend them against a company, victim or filer named in the items.
   6. Report filename: INTEL_{ts.replace('-','').replace(':','').replace(' ','_')[:15]}.md
 """
 
 
 def parse_action(text: str) -> tuple[str | None, dict | None]:
-    action_m = re.search(r"ACTION:\s*(\w+)", text, re.IGNORECASE)
-    params_m = re.search(r"PARAMS:\s*(\{.*?\})", text, re.DOTALL | re.IGNORECASE)
-    if not action_m:
-        return None, None
-    tool_name = action_m.group(1).strip()
-    params    = {}
-    if params_m:
-        try:
-            params = json.loads(params_m.group(1))
-        except json.JSONDecodeError:
-            for m in re.finditer(r'"(\w+)"\s*:\s*"([^"]*)"', params_m.group(1)):
-                params[m.group(1)] = m.group(2)
-    return tool_name, params
+    """ACTION + PARAMS from LLM output; the tool name is matched case- and separator-insensitively."""
+    return react_guard.parse_action(text, TOOL_NAMES)
 
 
 def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
+    global LAST_REPORT
+    LAST_REPORT = None   # this run's report only (fill_summary must never touch an older one)
     cprint(C_PHASE, "\n[PHASE 2] LLM analysis...")
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     formatted = _format_items_for_llm(scored_items)
@@ -793,15 +808,25 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
     action_history = []
     final_output   = ""
 
+    report_done, nudged = False, False
+
     while iteration < MAX_ITERATIONS:
         iteration += 1
+        if react_guard.near_limit(iteration, MAX_ITERATIONS, report_done):
+            cprint(C_WARN, "  [GUARD] two steps left without a report: asking for file_write")
+            messages.append({"role": "user", "content": react_guard.WRITE_NOW})
         cprint(C_PHASE, f"\nIteration {iteration}/{MAX_ITERATIONS} ")
         cprint(C_THINK, "  [LLM] Analyzing...")
 
-        response = ollama_call(messages, stream=True)
+        response = react_guard.first_step(ollama_call(messages, stream=True))
         messages.append({"role": "assistant", "content": response})
 
-        if "FINAL:" in response:
+        if react_guard.is_final(response) and not report_done and not nudged:
+            nudged = True
+            cprint(C_WARN, "  [GUARD] FINAL before any report: asking for file_write")
+            messages.append({"role": "user", "content": react_guard.NUDGE})
+            continue
+        if react_guard.is_final(response):
             fm = re.search(r"FINAL:\s*(.*)", response, re.DOTALL)
             if fm:
                 final_output = fm.group(1).strip()
@@ -823,6 +848,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
             action_history.append(action_key)
             cprint(C_TOOL, f"\n  → {tool_name}({params})")
             observation = dispatch_tool(tool_name, params)
+            report_done = report_done or react_guard.report_written(tool_name, observation)
 
         cprint(C_OBS, f"\n  [OBS] {observation[:400]}{'...' if len(observation)>400 else ''}")
         messages.append({"role": "user", "content": f"OBSERVATION: {observation}"})
@@ -830,6 +856,14 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
     else:
         cprint(C_WARN, f"\n[!] Max iterations reached.")
         final_output = "[Agent-08] Analysis complete. See report in reports/ directory."
+
+    # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes
+    if final_output and not final_output.startswith("[Agent-"):
+        if LAST_REPORT is not None:
+            report_builder.fill_summary(LAST_REPORT, final_output)
+        elif CURRENT_ITEMS:
+            tool_file_write(f"INTEL_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_auto.md",
+                            f"# AGENTS-HQ Intelligence Brief - {ts}\n\n## Executive Summary\n\n{final_output}\n")
 
     return final_output
 
@@ -945,6 +979,18 @@ def start_webhook_server():
 
 
 # ENTRY POINT
+
+def run_replay(path: str) -> None:
+    """Analysis + report on a saved fixture (tools/replay.py): same input every time, no side effects."""
+    global REPORTS_DIR
+    fx = replay.start(path)
+    REPORTS_DIR = replay.REPLAY_DIR
+    cprint(C_HEAD, f"[REPLAY] {replay.SOURCE}: {len(fx['items'])} raw items")
+    scored = score_and_filter(fx["items"])
+    analyze_with_llm(scored, int(fx.get("meta", {}).get("lookback_hours") or DEFAULT_LOOKBACK_HOURS))
+    replay.write_sidecar(LAST_REPORT, CURRENT_ITEMS)
+    print(f"[REPLAY] report: {LAST_REPORT}")
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(
@@ -956,8 +1002,13 @@ def main():
                         help="Comma-separated tracks: cti,gov,geo,kev,nvd,otx,patents")
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--n8n-server",  action="store_true")
+    parser.add_argument("--replay", metavar="FIXTURE", help="analyse a saved fixture (reports/fixtures/), no side effects")
     args = parser.parse_args()
     tee_stdout(AGENT_ID)
+
+    if args.replay:
+        run_replay(args.replay)
+        return
 
     if args.n8n_server:
         start_webhook_server()
