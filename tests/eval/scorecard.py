@@ -22,8 +22,8 @@ Metrics (lower is better unless noted):
   recs_forbidden            Agent-02 or Agent-05 aimed at a victim or filer from the items (must be 0)
   empty_headings            headings with nothing under them (must be 0)
   model_words               words the model wrote in Executive Summary + Key Findings (information)
-  wall_s / iterations / rag_lookups   replay timing from the sidecar's "run" block (information; empty on
-                            sidecars written before result-019)
+  wall_s / iterations / rag_lookups   replay timing from the sidecar's "run" block (information; "n/a" on
+                            sidecars written before result-019, a missing count is 0)
 """
 
 import json
@@ -114,8 +114,9 @@ def score(report: Path) -> dict:
         "cves_invalid": cves_invalid, "cves_invalid_unflagged": cves_unflagged,
         "recs_total": len(recs), "recs_no_agent": sum(1 for l in recs if not AGENT.search(l)),
         "recs_forbidden": forbidden, "recs_blocked": len(blocked), "empty_headings": empty, "model_words": words,
-        "wall_s": run.get("wall_s", ""), "iterations": run.get("iterations", ""),
-        "rag_lookups": (run.get("tools") or {}).get("rag_lookup", "") if run else "",
+        # 0 when the run block has no call; "n/a" only for sidecars written before the run block existed
+        "wall_s": run.get("wall_s", "n/a") if run else "n/a", "iterations": run.get("iterations", 0) if run else "n/a",
+        "rag_lookups": (run.get("tools") or {}).get("rag_lookup", 0) if run else "n/a",
     }
 
 

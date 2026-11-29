@@ -743,12 +743,13 @@ def tool_price_check(ticker: str) -> str:
     )
 
 
-def tool_rag_lookup(query: str) -> str:
-    cprint(C_TOOL, f"  [RAG_LOOKUP] {query[:60]}")
+def tool_rag_lookup(query) -> str:
+    cprint(C_TOOL, f"  [RAG_LOOKUP] {str(query)[:60]}")
     import sys
     sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
     from rag_mysql import rag_lookup, lookup_many
-    return facts.guarded_lookup([str(query or "")], CURRENT_ITEMS,
+    terms = [str(q) for q in query] if isinstance(query, list) else [str(query or "")]
+    return facts.guarded_lookup(terms, CURRENT_ITEMS,
                                 lambda ts: rag_lookup(ts[0]) if len(ts) == 1 else lookup_many(ts))
 
 
@@ -816,7 +817,7 @@ def dispatch_tool(name: str, params: dict) -> str:
     if name == "price_check":
         return tool_price_check(params.get("ticker", ""))
     elif name == "rag_lookup":
-        return tool_rag_lookup(params.get("query", ""))
+        return tool_rag_lookup(facts.lookup_query(params))
     elif name == "rag_ingest":
         return tool_rag_ingest(params.get("text", ""), params.get("doc_id"))
     elif name == "file_write":
@@ -990,7 +991,7 @@ def analyze_with_llm(scored_items: list[dict], watchlist: list[str],
         {"role": "user",
          "content": (
              f"Here are the {len(scored_items)} scored market intelligence items:\n\n"
-             f"{formatted}\n\n{facts.knowledge_block(scored_items)}\n\nBegin threat-nexus analysis."
+             f"{formatted}\n\n{facts.knowledge_block(scored_items, AGENT_ID)}\n\nBegin threat-nexus analysis."
          )},
     ]
 

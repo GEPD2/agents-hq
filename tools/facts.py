@@ -83,11 +83,27 @@ def facts_markdown(group: str, f: dict) -> str:
 
 
 CHECKED: set[str] = set()      # terms looked up in this run (platform block + earlier model lookups), lower case
+UNREACHABLE = False            # the platform lookup of this run found the database unreachable
 
 
 def _item_text(items: list[dict]) -> str:
     return " ".join(f"{i.get('title', '')} {i.get('summary', '')} {i.get('group', '')} {i.get('victim', '')} "
                     f"{i.get('entity', '')} {i.get('ticker', '')}" for i in items).lower()
+
+
+_QUERY_KEYS = ("query", "queries", "names", "name", "terms", "term", "q", "keywords", "entities")
+
+
+def lookup_query(params: dict):
+    """The lookup value whatever key the model used (lab result-020: {"names": [...]} was read as no term),
+    as tool names already are; a single unnamed parameter is taken as the query."""
+    if not isinstance(params, dict):
+        return params or ""
+    for k in _QUERY_KEYS:
+        if params.get(k):
+            return params[k]
+    vals = [v for v in params.values() if isinstance(v, (str, list)) and v]
+    return vals[0] if len(vals) == 1 else ""
 
 
 def guarded_lookup(terms: list[str], items: list[dict], lookup) -> str:
@@ -110,27 +126,42 @@ def guarded_lookup(terms: list[str], items: list[dict], lookup) -> str:
         parts.append(f"already checked above (see the knowledge block / earlier observation): {', '.join(done)}")
     if outside:
         parts.append(f"not part of this run's items, not looked up: {', '.join(outside)}")
-    if new:
+    if new and UNREACHABLE:
+        parts.append(f"knowledge base unreachable this run, not looked up: {', '.join(new)}")
+    elif new:
         CHECKED.update(t.strip().lower() for t in new)
         parts.append(lookup(new))
     return "\n".join(parts) if parts else "[RAG_LOOKUP] no term given"
 
 
-def knowledge_block(items: list[dict]) -> str:
+UNREACHABLE_NOTE = ("Knowledge base unreachable this run: earlier notes could not be checked (database not "
+                    "reachable from this host). Judge every item from today's data only; rag_lookup will not work.")
+
+
+def knowledge_block(items: list[dict], agent: str = "platform") -> str:
     """The knowledge-base lookup for lookup_terms(items), ready to put under the items in the first message.
-    Empty when there is nothing to look up or the database is unreachable (the run goes on without it)."""
+    Empty when there is nothing to look up. When the database cannot be reached the block says so and an error
+    event is logged (lab result-020: a VPN blocked the database and every run went on silently without it)."""
+    global UNREACHABLE
     CHECKED.clear()
+    UNREACHABLE = False
     terms = lookup_terms(items)
     if not terms:
         return ""
     try:
         from rag_mysql import lookup_many
         text = lookup_many(terms)
+        failed = text.count("lookup unavailable") == len(terms)
     except Exception:
-        return ""
-    if "lookup unavailable" in text and text.count("lookup unavailable") == len(terms):
-        return ""
-    CHECKED.clear()
+        failed = True
+    if failed:
+        UNREACHABLE = True
+        try:
+            from event_log import log_event
+            log_event(agent, "error", "failed", detail=f"knowledge base unreachable: {len(terms)} lookup terms not checked")
+        except Exception:
+            pass
+        return UNREACHABLE_NOTE
     CHECKED.update(t.lower() for t in terms)
     return ("Knowledge base, already checked by the platform for every group, victim, filer and CVE above "
             "(earlier notes are dated and are not today's items):\n" + text.split("\n", 1)[-1])

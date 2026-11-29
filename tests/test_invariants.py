@@ -168,3 +168,45 @@ def test_model_lookups_never_repeat_the_platform_or_leave_the_run(run, monkeypat
         facts.guarded_lookup(names[:1], run["items"], lookup)
         facts.guarded_lookup(names[:1], run["items"], lookup)
         assert calls == [names[:1]]
+
+
+@pytest.mark.parametrize("run", RUNS, ids=IDS)
+def test_an_unreachable_knowledge_base_is_said_and_logged(run, monkeypatch):
+    """No database: the first message says so, an error event is written, and no model lookup is attempted
+    (lab result-020: a VPN blocked MySQL and every run went on silently)."""
+    import event_log
+    import rag_mysql
+    monkeypatch.setattr(rag_mysql, "rag_lookup", lambda t, n_results=1: "[RAG_LOOKUP] Error: lost connection")
+    block = facts.knowledge_block(run["items"], "10")
+    if not facts.lookup_terms(run["items"]):
+        assert block == ""
+        return
+    assert block == facts.UNREACHABLE_NOTE and facts.UNREACHABLE
+    events = event_log.EVENTS_FILE.read_text().splitlines()
+    assert any('"knowledge base unreachable' in e for e in events)
+    calls = []
+    out = facts.guarded_lookup(facts.lookup_terms(run["items"])[:1], run["items"], lambda ts: calls.append(ts) or "")
+    assert calls == [] and "unreachable" in out
+
+
+def test_lookup_many_tries_a_down_database_once(monkeypatch):
+    import rag_mysql
+    tried = []
+    monkeypatch.setattr(rag_mysql, "rag_lookup", lambda t, n_results=1: tried.append(t) or "[RAG_LOOKUP] Error: down")
+    out = rag_mysql.lookup_many(["A", "B", "C"])
+    assert tried == ["A"] and out.count("lookup unavailable") == 3
+
+
+@pytest.mark.parametrize("key", facts._QUERY_KEYS)
+def test_lookup_query_reads_every_key_the_model_uses(key):
+    assert facts.lookup_query({key: ["HYFLOCK", "x"]}) == ["HYFLOCK", "x"]
+    assert facts.lookup_query({"whatever": "QILIN"}) == "QILIN"
+    assert facts.lookup_query({}) == ""
+
+
+@pytest.mark.parametrize("run", RUNS, ids=IDS)
+def test_no_item_sector_is_read_as_a_third_party(run):
+    for cat in rb._item_categories(run["items"]):
+        line = f"- Recommend Agent-05 to map the threat group's links to other {cat.title()} entities."
+        target = rb._third_party_target(line, run["items"])
+        assert target is None or target.strip(" .,").lower() != cat, (cat, target)

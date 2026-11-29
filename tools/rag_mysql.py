@@ -131,8 +131,12 @@ def rag_ingest_threat_actor(name: str, data: str) -> str:
 def lookup_many(terms: list[str], n_results: int = 1) -> str:
     """One knowledge-base lookup per name, as one observation (agents 08/09/10 run it before the model starts)."""
     parts = []
-    for t in terms:
+    for k, t in enumerate(terms):
         res = rag_lookup(t, n_results=n_results)
+        if k == 0 and res.startswith("[RAG_LOOKUP] Error"):
+            # the database is down for all of them: one failed connection, not one per term
+            parts = [f"- {x}: lookup unavailable" for x in terms]
+            break
         if "Not in knowledge base" in res:
             parts.append(f"- {t}: no earlier notes (not a sign that it is new)")
         elif res.startswith("[RAG_LOOKUP] Error"):

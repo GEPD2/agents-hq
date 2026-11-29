@@ -13,6 +13,7 @@ import pytest  # noqa: E402
 import event_log  # noqa: E402
 import replay  # noqa: E402
 import rag_mysql  # noqa: E402
+import facts  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -31,4 +32,7 @@ def _isolate_event_log(tmp_path, monkeypatch):
     def _no_db(*a, **k):
         raise RuntimeError("no database in unit tests")
     monkeypatch.setattr(rag_mysql, "_conn", _no_db)
+    # the per-run lookup state (tools/facts.py) starts empty in every test
+    facts.CHECKED.clear()
+    monkeypatch.setattr(facts, "UNREACHABLE", False)
     yield

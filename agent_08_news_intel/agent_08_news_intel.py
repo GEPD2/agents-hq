@@ -589,12 +589,13 @@ def tool_extract_iocs(text: str) -> str:
 
 
 # TOOL: RAG LOOKUP / INGEST
-def tool_rag_lookup(query: str) -> str:
-    cprint(C_TOOL, f"  [RAG_LOOKUP] {query[:60]}")
+def tool_rag_lookup(query) -> str:
+    cprint(C_TOOL, f"  [RAG_LOOKUP] {str(query)[:60]}")
     import sys
     sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
     from rag_mysql import rag_lookup, lookup_many
-    return facts.guarded_lookup([str(query or "")], CURRENT_ITEMS,
+    terms = [str(q) for q in query] if isinstance(query, list) else [str(query or "")]
+    return facts.guarded_lookup(terms, CURRENT_ITEMS,
                                 lambda ts: rag_lookup(ts[0]) if len(ts) == 1 else lookup_many(ts))
 
 
@@ -665,7 +666,7 @@ def dispatch_tool(name: str, params: dict) -> str:
     if replay.ACTIVE and name in replay.SIDE_EFFECT_TOOLS:
         return replay.skipped(name)
     if name == "rag_lookup":
-        return tool_rag_lookup(params.get("query", ""))
+        return tool_rag_lookup(facts.lookup_query(params))
     elif name == "extract_iocs":
         return tool_extract_iocs(params.get("text", ""))
     elif name == "rag_ingest":
@@ -808,7 +809,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
         {"role": "system",  "content": system_prompt},
         {"role": "user",
          "content": f"Here are the {len(scored_items)} scored intelligence items:\n\n{formatted}\n\n"
-                    f"{facts.knowledge_block(scored_items)}\n\nBegin analysis."},
+                    f"{facts.knowledge_block(scored_items, AGENT_ID)}\n\nBegin analysis."},
     ]
 
     iteration      = 0

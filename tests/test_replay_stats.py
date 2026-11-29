@@ -28,3 +28,19 @@ def test_tick_counts_nothing_outside_a_replay():
     replay.STATS.clear()
     replay.tick("iteration")
     assert not replay.STATS
+
+
+def test_scorecard_prints_zero_and_na_never_empty(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "eval"))
+    import scorecard
+    new, old = tmp_path / "NEW.md", tmp_path / "OLD.md"
+    for p in (new, old):
+        p.write_text("# R\n## Executive Summary\nok\n")
+    (tmp_path / "NEW.md.items.json").write_text(json.dumps(
+        {"fixture": "f", "run": {"wall_s": 1.0, "iterations": 2, "tools": {"file_write": 1}}, "items": []}))
+    (tmp_path / "OLD.md.items.json").write_text(json.dumps({"fixture": "f", "items": []}))
+    a, b = scorecard.score(new), scorecard.score(old)
+    assert (a["wall_s"], a["iterations"], a["rag_lookups"]) == (1.0, 2, 0)
+    assert (b["wall_s"], b["iterations"], b["rag_lookups"]) == ("n/a", "n/a", "n/a")

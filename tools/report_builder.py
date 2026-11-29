@@ -602,12 +602,31 @@ def _third_party_target(line: str, items: list[dict] | None) -> str | None:
         host = d.group(0).lower().rstrip(".")
         if not _own_scope(host):
             return host
+    categories = _item_categories(items)
     for ph in _PROPER_PHRASE.finditer(line):
+        if ph.group(0).strip(" .,").lower() in categories:
+            continue                              # a sector of the items' own taxonomy, not an organisation
         words = [w.lower().strip(".,") for w in re.split(r"[\s/]+", ph.group(0))]
         if any(w in _ORG_WORDS for w in words) and any(lexicon.kind(w) != "common" or w in _ORG_WORDS for w in words):
             if not re.match(r"(?i)agent[-\s]?\d", ph.group(0)):
                 return ph.group(0)
     return None
+
+
+_CATEGORY = re.compile(r"\b(?:Sector|Industry|Category):\s*([^|\n]+?)\s*(?:\||$)", re.I)
+
+
+def _item_categories(items: list[dict] | None) -> set[str]:
+    """Category values the collectors put on items (a ransomware.live "Sector: Government & Defense", a
+    sector / industry field): a recommendation naming one names a kind of target, not a third party
+    (lab result-020: Agent-05 at a threat group's links to "Government & Defense" entities was removed)."""
+    out = set()
+    for it in items or []:
+        for f in ("sector", "industry", "category"):
+            if it.get(f):
+                out.add(str(it[f]).strip().lower())
+        out.update(m.group(1).strip().lower() for m in _CATEGORY.finditer(str(it.get("summary") or "")))
+    return {c for c in out if c and c not in ("unknown", "n/a", "not found")}
 
 
 # organisation cue words: a capitalised phrase holding one of these names a company, bank, school, hospital ...

@@ -129,6 +129,11 @@ curl -s http://127.0.0.1:5678/healthz       # n8n
 curl -s http://127.0.0.1:11434/api/tags     # Ollama
 ```
 
+**VPN:** a VPN client that blocks local networks also blocks the Docker bridge, so agents and the panel
+cannot reach MySQL (runs lose evidence, threat-actor and knowledge-base writes). Keep the VPN off while
+AGENTS-HQ runs, or allow local networks / Docker bridges in the VPN client. A run that cannot reach the
+database says "Knowledge base unreachable this run" in its first message and logs an `error` event.
+
 ### Run tests
 
 ```bash
