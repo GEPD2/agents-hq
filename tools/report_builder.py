@@ -9,11 +9,32 @@ any heading the model left empty.
 
 import re
 
+import lexicon
+
 TIERS = (("CRITICAL", 80, 101), ("HIGH", 60, 80), ("MEDIUM", 30, 60), ("LOW", -1, 30))
 MAX_PER_TIER = 25
 _HEADING = re.compile(r"^(#{1,6})\s+\S")
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+\S")
 _BULLET_PREFIX = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+
+
+# Platform notes appended to a bullet: "_(unverified: ...)_", "_(item data: ...)_", ... Every check reads a line
+# without them and adds its own at most once, so compose() is idempotent (a second pass over a composed report,
+# as fill_summary or a replay does, changed nothing but duplicated notes and the count line: found on all 29
+# stored runs by tests/test_invariants.py).
+_NOTE_RE = re.compile(r"\s*_\((unverified|names no collected item|names no agent|item labels|item data)\b[^)]*\)_")
+
+
+def strip_notes(line: str) -> str:
+    return _NOTE_RE.sub("", line)
+
+
+def add_note(line: str, note: str) -> str:
+    """Append "_(note)_" unless the line already carries a note of the same kind."""
+    kind = _NOTE_RE.match(f" _({note})_")
+    if kind and any(m.group(1) == kind.group(1) for m in _NOTE_RE.finditer(line)):
+        return line
+    return line.rstrip() + f" _({note})_"
 
 
 def _section_bullets(lines: list[str], word: str) -> list[int]:
@@ -139,16 +160,35 @@ def metadata_section(meta: dict) -> str:
     return "\n".join(["## Run Metadata", "", "| Field | Value |", "|-------|-------|", *rows, ""])
 
 
+# "...breach.\\- **QDM International**: ..." (escaped list marker) and "... - **Cinelandia S.p.A**: ..." (one line
+# holding several findings): the model joins bullets that each start with a bold name (lab result-017).
+_JOINED = re.compile(r"(?<=\S)(?:\\-|\s+-)\s+(?=\*\*[^*\n]{2,80}\*\*)")
+
+
+def split_joined_bullets(analysis: str) -> str:
+    """Put each bold-named finding on its own bullet line. Only bullet lines that already start with a bold
+    name are split, so a dash inside ordinary prose is left alone."""
+    out = []
+    for line in (analysis or "").splitlines():
+        m = re.match(r"^(\s*[-*]\s+)\*\*", line)
+        if m and _JOINED.search(line):
+            out += [p if k == 0 else m.group(1) + p for k, p in enumerate(_JOINED.split(line))]
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def compose(model_md: str, items: list[dict], meta: dict, counts: dict | None = None) -> str:
     """Model analysis (empty headings removed) + code-written metadata and item list."""
     from safe_write import unescape_if_needed
-    analysis = strip_empty_sections(unescape_if_needed(model_md or ""))
+    analysis = split_joined_bullets(strip_empty_sections(unescape_if_needed(model_md or "")))
     analysis, _ = ground_findings(analysis, items)
     analysis = temper_moves(analysis, items)
     analysis = check_numbers(analysis, items)
     analysis = ensure_findings(analysis, items)
     analysis = check_recommendations(analysis, items)
     analysis = add_counts_to_summary(analysis, counts)
+    analysis = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", analysis)     # one blank line between blocks
     return analysis.rstrip("\n") + "\n\n" + metadata_section(meta) + "\n" + items_section(items, counts)
 
 
@@ -191,21 +231,8 @@ _COUNT_LINE = re.compile(r"^\*\*This run scored .*\*\*$")
 
 
 _TOKEN = re.compile(r"\bCVE-\d{4}-\d{4,7}\b|\b[A-Z][A-Za-z0-9&.\-]{2,}\b")
-_COMMON = {w.lower() for w in (
-    "The", "This", "These", "Critical", "High", "Medium", "Low", "Agent", "Platform", "Recommendation",
-    "Recommendations", "Key", "Findings", "Executive", "Summary", "Run", "Items", "Item", "Report", "Data",
-    "Threat", "Threats", "Activity", "Security", "Cybersecurity", "Ransomware", "Group", "Groups", "Market",
-    "SEC", "Price", "Prices", "Stock", "Stocks", "Recent", "New", "Multiple", "Several", "Potential", "Monitor",
-    "AGENTS-HQ", "OSINT", "IOC", "IOCs", "CVE", "Dark", "Web", "Intel", "Brief", "Notes", "Actor", "Actors")}
-
-
 NO_MODEL_REPORT = ("_The model wrote no report this run; the sections below are built by the platform "
                    "from the collected data._")
-
-_STARTERS = {"same", "this", "these", "that", "those", "the", "a", "an", "multiple", "several", "new", "recent",
-             "another", "both", "all", "most", "many", "some", "no", "one", "two", "three", "critical", "high",
-             "medium", "low", "key", "major", "significant", "potential", "possible", "ongoing", "active",
-             "increased", "continued", "further", "notable", "overall", "there", "it", "its", "their"}
 
 _CVE_LIKE = re.compile(r"\bCVE-[0-9X]{2,}(?:-[0-9X]+)?\b", re.IGNORECASE)
 _CVE_FULL = re.compile(r"\bcve-\d{4}-\d{4,7}\b")
@@ -213,20 +240,39 @@ _WORDS = re.compile(r"[a-z0-9][a-z0-9&\-]*[a-z0-9]|[a-z0-9]")
 
 
 def _bullet_tokens(text: str) -> set[str]:
-    """Names in a bullet: capitalised words, tickers, CVEs; the first word is skipped because a
-    sentence-initial capital says nothing (lab result-011: "Same" matched the corpus)."""
-    words = _TOKEN.findall(text or "")
+    """Names in a bullet: CVE ids and the words tools/lexicon.py classes as names (written with a capital
+    mid-sentence across the stored runs). A capitalised word the lexicon has not seen counts as a name, except
+    as the first word of the bullet, where a capital says nothing."""
     first = re.match(r"\W*([A-Za-z0-9][\w&\-]*)", text or "")
     toks = set()
-    for k, w in enumerate(words):
-        # skip the first word only when it is an ordinary sentence starter ("Same", "This"); a ticker or
-        # name in that position ("SAIC: ...") is the strongest grounding token (lab result-013)
-        if k == 0 and first and w == first.group(1) and w.lower() in _STARTERS:
+    for k, w in enumerate(_TOKEN.findall(text or "")):
+        word = w.strip(".-")
+        if _CVE_LIKE.fullmatch(word):
+            toks.add(word.lower())
             continue
-        w = w.strip(".-").lower()
-        if w and w not in _COMMON:
-            toks.add(w)
+        kind = lexicon.kind(word)
+        if kind == "name" or (kind == "unknown" and not (k == 0 and first and w == first.group(1))):
+            toks.add(word.lower())
     return toks
+
+
+_PROPER_PHRASE = re.compile(r"\b[A-Z][\w&\-]+(?:\s+(?:of|and|&|de|der|du|la|the)?\s*[A-Z][\w&\-]+)+")
+_CONNECTORS = {"of", "and", "de", "der", "du", "la", "the"}
+
+
+def _invented_names(text: str, corpus_words: set[str]) -> list[str]:
+    """Multi-word proper names of which no word occurs in the collected items. Single capitalised words are
+    left alone: in a bullet that names its item they are mostly ordinary words."""
+    out = []
+    for m in _PROPER_PHRASE.finditer(text):
+        words = [w.lower().strip(".-") for w in re.split(r"[\s/]+", m.group(0))]
+        # the phrase shape (capitalised words joined) marks a name; it is invented when none of its words is in
+        # the items and it is not made of ordinary words only ("Bank of America": bank is common, america a name)
+        sig = [w for w in words if w and w not in _CONNECTORS and w != "&"]
+        if (len(sig) >= 2 and not any(w in corpus_words for w in sig)
+                and any(lexicon.kind(w) != "common" for w in sig)):
+            out.append(m.group(0))
+    return out
 
 
 def ground_findings(analysis: str, items: list[dict]) -> tuple[str, int]:
@@ -247,20 +293,24 @@ def ground_findings(analysis: str, items: list[dict]) -> tuple[str, int]:
     targets = set(_section_bullets(lines, "key findings"))
     for i, line in enumerate(lines):
         if i in targets:
-            text = re.sub(r"[*`_]", "", _BULLET_PREFIX.sub("", line))
+            text = re.sub(r"[*`_]", "", _BULLET_PREFIX.sub("", strip_notes(line)))
             bad_cves = [c for c in _CVE_LIKE.findall(text) if c.lower() not in corpus_cves]
             toks = _bullet_tokens(text)
             names_item = any(item_mentioned(text, it) for it in items)
             unknown = sorted(t for t in toks if t not in corpus_words and not _CVE_LIKE.fullmatch(t))
             known = [t for t in toks if t in corpus_words]
             if bad_cves:
-                line = line.rstrip() + f" _(unverified: {', '.join(bad_cves)} not in the collected items)_"
+                line = add_note(line, f"unverified: {', '.join(bad_cves)} not in the collected items")
                 marked += 1
             elif not names_item and unknown:
-                line = line.rstrip() + f" _(unverified: {', '.join(unknown[:4])} not in the collected items)_"
+                line = add_note(line, f"unverified: {', '.join(unknown[:4])} not in the collected items")
                 marked += 1
             elif not names_item and not known:
-                line = line.rstrip() + " _(names no collected item)_"
+                line = add_note(line, "names no collected item")
+                marked += 1
+            elif names_item and (invented := _invented_names(text, corpus_words)):
+                # right item, invented attribute (lab result-017: "Brit Ltd ... part of the Bank of America group")
+                line = add_note(line, f"unverified: {', '.join(invented[:3])} not in the collected items")
                 marked += 1
         out.append(line)
     return "\n".join(out), marked
@@ -270,15 +320,22 @@ def add_counts_to_summary(analysis: str, counts: dict | None) -> str:
     misstate the tiers (lab result-010: "mostly medium" with 15 CRITICAL items)."""
     if not counts:
         return analysis
-    lines = (analysis or "").splitlines()
+    lines = [l for l in (analysis or "").splitlines() if not _COUNT_LINE.match(l.strip())]
     count_line = f"**{counts_sentence(counts)}**"
     for i, line in enumerate(lines):
         if _HEADING.match(line) and "executive summary" in line.lower():
-            return "\n".join(lines[:i + 1] + ["", count_line] + lines[i + 1:])
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            rest = lines[j:]
+            return "\n".join(lines[:i + 1] + ["", count_line] + ([""] + rest if rest else []))
     # No summary (the model left it empty and strip_empty_sections removed it): create it under the title, so
     # the counts are always stated and fill_summary can add the FINAL text below them (lab audit 2026-11-28).
     at = 1 if lines and lines[0].startswith("# ") else 0
-    return "\n".join(lines[:at] + ["", "## Executive Summary", "", count_line, ""] + lines[at:])
+    rest = lines[at:]
+    while rest and not rest[0].strip():
+        rest = rest[1:]
+    return "\n".join(lines[:at] + ["", "## Executive Summary", "", count_line, ""] + rest)
 
 
 _OHLCV_TICKER = re.compile(r"\[OHLCV\]\s+([A-Z][A-Z0-9.\-^=]{0,9})\b")
@@ -318,7 +375,7 @@ def temper_moves(analysis: str, items: list[dict]) -> str:
                     if new != part:
                         parts[k], touched = new, touched | here
             if touched:
-                line = "".join(parts).rstrip() + f" _(item labels {', '.join(sorted(touched))} a small move)_"
+                line = add_note("".join(parts), f"item labels {', '.join(sorted(touched))} a small move")
         out.append(line)
     return "\n".join(out)
 
@@ -340,7 +397,7 @@ def _names_ticker(text: str, t: str) -> bool:
 _NAME_WORDS = re.compile(r"[a-z0-9]+")
 _SUFFIX_WORDS = {"inc", "incorporated", "co", "corp", "corporation", "company", "llc", "ltd", "limited", "plc",
                  "lp", "llp", "sa", "spa", "s", "p", "a", "ag", "nv", "bv", "gmbh", "group", "holdings", "holding",
-                 "the", "of", "and", "com", "net", "org", "www", "https", "http", "wa"}
+                 "the", "of", "and", "com", "net", "org", "www", "https", "http"}
 _DOMAIN = re.compile(r"\b(?:https?://)?(?:www\.)?([a-z0-9][a-z0-9\-]{2,})\.[a-z]{2,}(?:\.[a-z]{2})?\b", re.I)
 
 
@@ -357,6 +414,8 @@ def item_names(item: dict) -> list[tuple[str, ...]]:
         if v and v.lower() not in ("unknown", "unknown filer"):
             raw += re.split(r"\s*(?:/|\||;|\(|\)|,(?=\s*[A-Z]{1,5}\b))\s*", v)
             raw += [m.group(1) for m in _DOMAIN.finditer(v)]
+    for k in ("website", "domain"):                 # the item's own site names it ("imigrasi.go.id")
+        raw += [m.group(1) for m in _DOMAIN.finditer(str(item.get(k) or ""))]
     if not raw:
         for k in ("group", "ticker"):
             v = str(item.get(k) or "").strip()
@@ -382,18 +441,37 @@ def _contains(words: list[str], seq: tuple[str, ...]) -> bool:
     return any(tuple(words[i:i + n]) == seq for i in range(len(words) - n + 1))
 
 
+CONTAINMENT = 0.6
+
+
+def _contains_most(words: set[str], seq: tuple[str, ...]) -> bool:
+    """Most of a long name, in any order, including one of its names ("Dirjen Imigrasi Hendarsam Marantoko"
+    for the collected "Dirjen Imigrasi Hendarsam Marantoko membantah", lab result-018). Ordinary words do not
+    count, so "Standard Chartered" does not name "Standard Nuclear (STDN)"."""
+    sig = [w for w in dict.fromkeys(seq) if lexicon.kind(w) != "common"]
+    if len(sig) < 2:
+        return False
+    hits = [w for w in sig if w in words]
+    return len(hits) / len(sig) >= CONTAINMENT and any(lexicon.kind(w) == "name" for w in hits)
+
+
 def item_mentioned(text: str, item: dict) -> bool:
-    """True when `text` names the item (any of item_names, as whole words, spelling-insensitive)."""
+    """True when `text` names the item: one of item_names as a whole-word sequence, or most of a long name
+    (spelling-, case- and order-insensitive; company suffixes ignored)."""
     words = _name_seq(text)
     words += [m.group(1).lower() for m in _DOMAIN.finditer(text or "")]
-    return any(_contains(words, seq) for seq in item_names(item))
+    names = item_names(item)
+    if any(_contains(words, seq) for seq in names):
+        return True
+    bag = set(words)
+    return any(_contains_most(bag, seq) for seq in names)
 
 
 def ensure_findings(analysis: str, items: list[dict], limit: int = 8) -> str:
     """Every CRITICAL item must appear in Key Findings. Items no bullet names are appended by the platform
     (lab result-014: one off-target bullet used to suppress this, and all three reports missed CRITICAL items)."""
     lines = (analysis or "").splitlines()
-    bullets = [lines[k].lower() for k in _section_bullets(lines, "key findings")]
+    bullets = [strip_notes(lines[k]).lower() for k in _section_bullets(lines, "key findings")]
     start = next((k for k, line in enumerate(lines) if _HEADING.match(line) and "key findings" in line.lower()), None)
     text = " ".join(bullets)
     critical = [i for i in items if int(i.get("score") or 0) >= 80]
@@ -463,9 +541,9 @@ def check_numbers(analysis: str, items: list[dict]) -> str:
     targets = set(_section_bullets(lines, "key findings"))
     for i, line in enumerate(lines):
         if i in targets:
-            _, wrong = figure_mismatches(line, facts)
+            _, wrong = figure_mismatches(strip_notes(line), facts)
             if wrong:
-                line = line.rstrip() + f" _(item data: {'; '.join(wrong)})_"
+                line = add_note(line, f"item data: {'; '.join(wrong)}")
         out.append(line)
     return "\n".join(out)
 
@@ -516,7 +594,48 @@ def _third_party_target(line: str, items: list[dict] | None) -> str | None:
             name = it.get("victim") or it.get("entity") or it.get("ticker") or _clean(it.get("title"), 60)
             return str(name)
     m = _THIRD_PARTY_WORDS.search(line)
-    return m.group(0) if m else None
+    if m:
+        return m.group(0)
+    # any host or organisation outside the operator's own scope is a third party, named in the items or not
+    # (corpus 2026-11-29: "Agent-02 to investigate potential threats against Bank of America")
+    for d in _HOST.finditer(line):
+        host = d.group(0).lower().rstrip(".")
+        if not _own_scope(host):
+            return host
+    for ph in _PROPER_PHRASE.finditer(line):
+        words = [w.lower().strip(".,") for w in re.split(r"[\s/]+", ph.group(0))]
+        if any(w in _ORG_WORDS for w in words) and any(lexicon.kind(w) != "common" or w in _ORG_WORDS for w in words):
+            if not re.match(r"(?i)agent[-\s]?\d", ph.group(0)):
+                return ph.group(0)
+    return None
+
+
+# organisation cue words: a capitalised phrase holding one of these names a company, bank, school, hospital ...
+_ORG_WORDS = {"inc", "incorporated", "ltd", "limited", "llc", "plc", "corp", "corporation", "company", "co", "gmbh",
+              "ag", "sa", "spa", "nv", "bv", "group", "holdings", "bank", "university", "college", "school", "hospital",
+              "clinic", "insurance", "ministry", "government", "agency", "bureau", "department", "council", "foundation"}
+_HOST = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b", re.I)
+
+
+def _own_scope(host: str) -> bool:
+    """Private / loopback addresses, and hosts or networks listed in AHQ_OWN_SCOPE (comma separated), are the
+    operator's own; everything else is a third party for Agent-02/05."""
+    import ipaddress
+    import os
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback:
+            return True
+    except ValueError:
+        ip = None
+    for entry in filter(None, (e.strip().lower() for e in os.environ.get("AHQ_OWN_SCOPE", "").split(","))):
+        try:
+            if ip is not None and ip in ipaddress.ip_network(entry, strict=False):
+                return True
+        except ValueError:
+            if host == entry or host.endswith("." + entry):
+                return True
+    return False
 
 
 def check_recommendations(analysis: str, items: list[dict] | None = None) -> str:
@@ -531,14 +650,15 @@ def check_recommendations(analysis: str, items: list[dict] | None = None) -> str
     targets = set(_section_bullets(lines, "recommendation"))
     for i, line in enumerate(lines):
         if i in targets:
-            agents = {m.group(1) for m in _AGENT_REF.finditer(line)}
-            target = _third_party_target(line, items) if agents & _ACTIVE_AGENTS else None
+            plain = strip_notes(line)
+            agents = {m.group(1) for m in _AGENT_REF.finditer(plain)}
+            target = _third_party_target(plain, items) if agents & _ACTIVE_AGENTS else None
             if target:
                 indent = _BULLET_PREFIX.match(line).group(0)
                 line = (f"{indent}_Platform removed a recommendation that sent an active agent (Agent-02/05) at "
                         f"a third party ({_md_escape(_clean(target, 60))}). Agent-02/05 act only on targets the "
                         f"operator is authorised to test; use Agent-01 (passive OSINT) instead._")
             elif not agents:
-                line = line.rstrip() + " _(names no agent: not a platform action)_"
+                line = add_note(line, "names no agent: not a platform action")
         out.append(line)
     return "\n".join(out)

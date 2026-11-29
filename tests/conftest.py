@@ -12,6 +12,7 @@ import pytest  # noqa: E402
 
 import event_log  # noqa: E402
 import replay  # noqa: E402
+import rag_mysql  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -26,4 +27,8 @@ def _isolate_event_log(tmp_path, monkeypatch):
     monkeypatch.setattr(replay, "FIXTURE_DIR", tmp_path / "fixtures")
     monkeypatch.setattr(replay, "REPLAY_DIR", tmp_path / "replay")
     monkeypatch.setattr(replay, "ACTIVE", False)
+    # no test reaches the real MySQL on this host (the knowledge-base lookup now runs before every LLM loop)
+    def _no_db(*a, **k):
+        raise RuntimeError("no database in unit tests")
+    monkeypatch.setattr(rag_mysql, "_conn", _no_db)
     yield

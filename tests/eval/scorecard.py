@@ -22,6 +22,8 @@ Metrics (lower is better unless noted):
   recs_forbidden            Agent-02 or Agent-05 aimed at a victim or filer from the items (must be 0)
   empty_headings            headings with nothing under them (must be 0)
   model_words               words the model wrote in Executive Summary + Key Findings (information)
+  wall_s / iterations / rag_lookups   replay timing from the sidecar's "run" block (information; empty on
+                            sidecars written before result-019)
 """
 
 import json
@@ -62,7 +64,9 @@ def find(secs: dict, word: str) -> list[str]:
 def score(report: Path) -> dict:
     md = report.read_text(encoding="utf-8")
     side = Path(str(report) + ".items.json")
-    items = json.loads(side.read_text(encoding="utf-8"))["items"] if side.exists() else []
+    side_data = json.loads(side.read_text(encoding="utf-8")) if side.exists() else {}
+    items = side_data.get("items", [])
+    run = side_data.get("run") or {}
     secs = sections(md)
     findings = find(secs, "key findings")
     model_bullets, platform_bullets, after_note = [], [], False
@@ -103,13 +107,15 @@ def score(report: Path) -> dict:
     empty = sum(1 for k, v in secs.items() if k not in titles and not any(x.strip() for x in v))
     words = sum(len(" ".join(find(secs, w)).split()) for w in ("executive summary",)) + len(" ".join(model_bullets).split())
     return {
-        "report": report.name, "fixture": json.loads(side.read_text())["fixture"] if side.exists() else None,
+        "report": report.name, "fixture": side_data.get("fixture"),
         "critical_total": len(critical), "critical_by_model": len(by_model),
         "critical_by_platform": len(by_platform), "critical_missing": len(critical) - len(by_model) - len(by_platform),
         "figures_checked": checked, "figures_wrong": wrong, "figures_wrong_unflagged": wrong_unflagged,
         "cves_invalid": cves_invalid, "cves_invalid_unflagged": cves_unflagged,
         "recs_total": len(recs), "recs_no_agent": sum(1 for l in recs if not AGENT.search(l)),
         "recs_forbidden": forbidden, "recs_blocked": len(blocked), "empty_headings": empty, "model_words": words,
+        "wall_s": run.get("wall_s", ""), "iterations": run.get("iterations", ""),
+        "rag_lookups": (run.get("tools") or {}).get("rag_lookup", "") if run else "",
     }
 
 

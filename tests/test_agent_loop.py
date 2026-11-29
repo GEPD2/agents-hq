@@ -57,3 +57,27 @@ def test_platform_report_at_the_iteration_limit(monkeypatch, tmp_path):
     assert len(reports) == 1 and "built by the platform" in reports[0].read_text()
     assert len(sent) == agent10.MAX_ITERATIONS
     assert sent[-1][1]["content"] == sent[0][1]["content"]          # the items message is never compacted
+
+
+def test_platform_records_every_group_and_puts_lookups_in_the_first_message(monkeypatch, tmp_path):
+    import rag_mysql
+    recorded, looked = [], []
+    monkeypatch.setattr(rag_mysql, "record_actor_facts", lambda n, f, c: recorded.append((n, f["victims"])) or "ok")
+    monkeypatch.setattr(rag_mysql, "lookup_many", lambda terms, n_results=1: looked.append(terms) or
+                        "[RAG_LOOKUP] 2 names checked:\n- QILIN: no earlier notes (not a sign that it is new)")
+    monkeypatch.setattr(rag_mysql, "set_threat_actor_techniques", lambda *a: True)
+    out, reports, sent = _run(monkeypatch, tmp_path, ["ACTION: FINAL", "ACTION: FINAL"])
+    assert looked and "QILIN" in looked[0] and "Acme Hospital" in looked[0]
+    assert "already checked by the platform" in sent[0][1]["content"]
+    agent10._finalize_report(None, {}, [])
+    assert recorded == [("QILIN", ["Acme Hospital"])]
+
+
+def test_replay_records_no_facts(monkeypatch, tmp_path):
+    import rag_mysql
+    import replay
+    monkeypatch.setattr(rag_mysql, "record_actor_facts", lambda *a: (_ for _ in ()).throw(AssertionError("wrote")))
+    monkeypatch.setattr(replay, "ACTIVE", True)
+    monkeypatch.setattr(agent10, "LAST_REPORT", None)
+    agent10.CURRENT_ITEMS[:] = ITEMS
+    agent10._finalize_report(None, {}, [])

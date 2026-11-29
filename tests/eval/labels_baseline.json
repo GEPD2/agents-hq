@@ -1,0 +1,30 @@
+{
+ "cold": {
+  "ground": {
+   "precision": 0.875,
+   "recall": 0.875
+  },
+  "mention": {
+   "precision": 1.0,
+   "recall": 1.0
+  },
+  "rec": {
+   "precision": 1.0,
+   "recall": 1.0
+  }
+ },
+ "lexicon": {
+  "ground": {
+   "precision": 1.0,
+   "recall": 1.0
+  },
+  "mention": {
+   "precision": 1.0,
+   "recall": 1.0
+  },
+  "rec": {
+   "precision": 1.0,
+   "recall": 1.0
+  }
+ }
+}

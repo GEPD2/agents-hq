@@ -140,6 +140,24 @@ pytest
 Covers the security surface (headers, CORS, Host allowlist, rate limits), the login flow,
 endpoint shapes and input validation, and an offline-first asset check.
 
+### Evaluate report rules on stored runs
+
+Report checks are rules tested on every stored run, not on single examples:
+
+```bash
+pytest tests/                        # unit tests + invariants over every stored run
+python3 tools/lexicon.py build       # relearn names vs ordinary words from stored data (after new runs)
+python3 tests/eval/labels.py         # precision / recall of the rules on the lab's labelled cases
+python3 tests/eval/scorecard.py reports/replay/<report>.md   # one replayed report
+```
+
+- Every live run of agents 08/09/10 saves its items to `reports/fixtures/`; `--replay <fixture>` re-runs
+  the analysis on them without side effects (reports in `reports/replay/`).
+- A new finding becomes a row in `tests/eval/labels.jsonl`. A rule change is accepted when no kind loses
+  precision or recall (`labels.py --record` stores the new baseline).
+- `runtime/config/lexicon.json` is built from local data and is not committed; without it the cold-start
+  word lists apply (separate baseline).
+
 ### Stop
 
 ```bash

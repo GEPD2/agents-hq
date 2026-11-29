@@ -43,6 +43,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import react_guard
 import report_builder
 import replay
+import normalize
+import facts
 from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import llm_config  # noqa: E402
 import webhook_guard
@@ -699,7 +701,8 @@ def deduplicate(items: list[dict]) -> list[dict]:
 
 def score_and_filter(items: list[dict],
                       max_items: int = MAX_ITEMS_FOR_LLM) -> list[dict]:
-    replay.save_fixture(AGENT_ID, items)
+    replay.save_fixture(AGENT_ID, items)                  # fixtures keep the items as collected
+    items = [normalize.normalize_item(i) for i in items]  # current cleaning rules, live and replay
     deduped = deduplicate(items)
     for item in deduped:
         if item.get("track") != "ohlcv":
@@ -744,8 +747,9 @@ def tool_rag_lookup(query: str) -> str:
     cprint(C_TOOL, f"  [RAG_LOOKUP] {query[:60]}")
     import sys
     sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
-    from rag_mysql import rag_lookup
-    return rag_lookup(query)
+    from rag_mysql import rag_lookup, lookup_many
+    return facts.guarded_lookup([str(query or "")], CURRENT_ITEMS,
+                                lambda ts: rag_lookup(ts[0]) if len(ts) == 1 else lookup_many(ts))
 
 
 def tool_rag_ingest(text: str, doc_id: str | None = None) -> str:
@@ -806,6 +810,7 @@ TOOL_NAMES = ("price_check", "rag_lookup", "rag_ingest", "file_write")
 
 
 def dispatch_tool(name: str, params: dict) -> str:
+    replay.tick(name)
     if replay.ACTIVE and name in replay.SIDE_EFFECT_TOOLS:
         return replay.skipped(name)
     if name == "price_check":
@@ -923,7 +928,8 @@ Conclude with:
   FINAL: <one-paragraph executive summary for the operator>
 
 Analysis workflow:
-  1. For CRITICAL items (SEC 8-K, price drops >10%): call rag_lookup for prior context.
+  1. The knowledge base was already checked for every filer and company of the CRITICAL and HIGH items
+     (below the items). Call rag_lookup only for another name you need.
   2. For tickers with unusual signals: call price_check for deeper detail if needed.
   3. Compose the full market intelligence report.
   4. Call rag_ingest with the complete brief.
@@ -984,7 +990,7 @@ def analyze_with_llm(scored_items: list[dict], watchlist: list[str],
         {"role": "user",
          "content": (
              f"Here are the {len(scored_items)} scored market intelligence items:\n\n"
-             f"{formatted}\n\nBegin threat-nexus analysis."
+             f"{formatted}\n\n{facts.knowledge_block(scored_items)}\n\nBegin threat-nexus analysis."
          )},
     ]
 
@@ -996,6 +1002,7 @@ def analyze_with_llm(scored_items: list[dict], watchlist: list[str],
 
     while iteration < MAX_ITERATIONS:
         iteration += 1
+        replay.tick("iteration")
         if react_guard.near_limit(iteration, MAX_ITERATIONS, report_done):
             cprint(C_WARN, "  [GUARD] two steps left without a report: asking for file_write")
             messages.append({"role": "user", "content": react_guard.WRITE_NOW})
@@ -1072,7 +1079,7 @@ def run_pipeline(watchlist: list[str] | None = None,
 
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     cprint(C_HEAD, f"\n{'='*64}")
-    cprint(C_HEAD, f"  AGENT-09 - MARKET INTEL")
+    cprint(C_HEAD, "  AGENT-09 - MARKET INTEL")
     cprint(C_HEAD, f"  Watchlist : {len(watchlist)} tickers  |  Started : {ts}")
     cprint(C_HEAD, f"{'='*64}")
 

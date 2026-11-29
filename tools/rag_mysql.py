@@ -128,6 +128,47 @@ def rag_ingest_threat_actor(name: str, data: str) -> str:
         return f"[UPDATE_TA] Error: {e}"
 
 
+def lookup_many(terms: list[str], n_results: int = 1) -> str:
+    """One knowledge-base lookup per name, as one observation (agents 08/09/10 run it before the model starts)."""
+    parts = []
+    for t in terms:
+        res = rag_lookup(t, n_results=n_results)
+        if "Not in knowledge base" in res:
+            parts.append(f"- {t}: no earlier notes (not a sign that it is new)")
+        elif res.startswith("[RAG_LOOKUP] Error"):
+            parts.append(f"- {t}: lookup unavailable")
+        else:
+            parts.append(f"- {t}: " + res.split(":\n", 1)[-1][:300])
+    return f"[RAG_LOOKUP] {len(terms)} names checked:\n" + "\n".join(parts)
+
+
+def record_actor_facts(name: str, facts: dict, content: str) -> str:
+    """Platform-derived facts for a group: creates the profile row when missing (content = the facts), and on an
+    existing row only refreshes metadata.facts, so the model's own notes in `content` are kept."""
+    if not _HAS_PYMYSQL:
+        return "[ACTOR_FACTS] Error: pymysql not installed"
+    try:
+        name = name.strip().upper()
+        actor_id = "ta_" + re.sub(r'[^a-z0-9]', '_', name.lower())
+        ts = datetime.utcnow()
+        meta = json.dumps({"group_name": name, "facts": facts, "facts_updated": ts.strftime('%Y-%m-%dT%H:%M:%SZ')})
+        with _conn() as c:
+            with c.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO threat_actors (id, name, content, last_updated, metadata)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        last_updated=VALUES(last_updated),
+                        metadata=JSON_SET(COALESCE(metadata, JSON_OBJECT()),
+                                          '$.facts', CAST(%s AS JSON), '$.facts_updated', %s)
+                """, (actor_id, name, f"# Threat Actor Profile: {name}\n\n{content}", ts, meta,
+                      json.dumps(facts), ts.strftime('%Y-%m-%dT%H:%M:%SZ')))
+            c.commit()
+        return f"[ACTOR_FACTS] {name}"
+    except Exception as e:
+        return f"[ACTOR_FACTS] Error: {e}"
+
+
 def set_threat_actor_techniques(name: str, techniques: list[dict]) -> bool:
     """Store ATT&CK techniques in the profile's metadata (content is left to the LLM profile).
     Only updates an existing profile row. techniques: [{"id", "name", "source", "confidence"}]."""

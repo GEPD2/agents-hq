@@ -1,5 +1,8 @@
 import report_builder as rb
 
+# Cases of the form "is this bullet flagged / is this item named / is this recommendation removed" are rows of
+# tests/eval/labels.jsonl (checked by tests/test_labels.py), not one test function per company name.
+
 TEMPLATE_ONLY = """# Brief - now
 ## Run Metadata
 ## CRITICAL - New Victims
@@ -70,41 +73,13 @@ def test_fill_summary_leaves_real_analysis_alone(tmp_path):
     assert "Real." in p.read_text() and "other text" not in p.read_text()
 
 
-def test_unverified_finding_is_flagged():
-    items = [{"title": "[SEC 8-K] ACME CORP - data breach", "score": 65, "entity": "ACME CORP"},
-             {"title": "[OHLCV] NVDA (NVIDIA): -3.9%", "score": 40, "ticker": "NVDA"}]
-    md = "# B\n## Key Findings\n- ACME disclosed a breach in its 8-K.\n- NVDA fell 3.9%.\n- Microsoft and the FAA reported a nationwide outage.\n"
-    out, n = rb.ground_findings(md, items)
-    assert n == 1 and "FAA reported a nationwide outage. _(unverified" in out
-    assert "ACME disclosed a breach in its 8-K.\n" in out + "\n"
-
 
 def test_counts_line_heads_the_summary():
     c = {"CRITICAL": 15, "HIGH": 2, "MEDIUM": 20, "LOW": 0}
     out = rb.compose("# B\n## Executive Summary\nMostly medium items.\n", ITEMS, {}, c)
-    assert "## Executive Summary\n\n**This run scored 15 CRITICAL, 2 HIGH, 20 MEDIUM and 0 LOW items.**\nMostly medium" in out
+    assert "## Executive Summary\n\n**This run scored 15 CRITICAL, 2 HIGH, 20 MEDIUM and 0 LOW items.**\n\nMostly medium" in out
 
 
-def test_invented_and_mangled_cves_are_flagged():
-    items = [{"title": "ZIP Slip in Epiphany browser CVE-2026-77679", "score": 85},
-             {"title": "Same-origin bypass in Acme Portal", "score": 60}]
-    md = ("# B\n## Key Findings\n"
-          "- **CVE-22319 / CVE-52342**: Same vulnerability reported under multiple identifiers.\n"
-          "- **CVE-26794**: ZIP Slip vulnerability in Epiphany browser.\n"
-          "- **CVE-2026-77679**: ZIP Slip in Epiphany.\n"
-          "- Acme Portal has a same-origin bypass.\n")
-    out, n = rb.ground_findings(md, items)
-    lines = out.splitlines()
-    assert "CVE-22319, CVE-52342 not in the collected items" in lines[2]
-    assert "CVE-26794 not in the collected items" in lines[3]
-    assert "unverified" not in lines[4] and "unverified" not in lines[5]
-    assert n == 2
-
-
-def test_sentence_initial_word_does_not_ground_a_bullet():
-    items = [{"title": "Same day patch for Foo", "score": 40}]
-    out, n = rb.ground_findings("# B\n## Key Findings\n- Same Martians attacked Zorblax.\n", items)
-    assert n == 1
 
 
 OHLCV = [{"title": "[OHLCV] NVDA (NVIDIA): -3.15% - MACD_BEARISH", "score": 50, "summary": "Price: $170 (-3.15%, small move) | RSI: 37 (neutral)"},
@@ -112,10 +87,6 @@ OHLCV = [{"title": "[OHLCV] NVDA (NVIDIA): -3.15% - MACD_BEARISH", "score": 50, 
           "summary": "Price: $110 (+4.47%, small move) | RSI: 57 (neutral)"},
          {"title": "[SEC 8-K] KAVILCO INC - material cybersecurity", "score": 100, "summary": "Filed 2026-11-27"}]
 
-
-def test_ticker_as_first_word_grounds_the_bullet():
-    out, n = rb.ground_findings("# B\n## Key Findings\n- SAIC: Strong gain of 4.47% in a bearish market.\n", OHLCV)
-    assert n == 0 and "unverified" not in out
 
 
 def test_hype_on_a_small_move_is_tempered():
@@ -166,10 +137,6 @@ def test_wrong_figures_get_the_item_data():
     assert "item data" not in out[3]
 
 
-def test_cve_placeholder_is_flagged():
-    out, n = rb.ground_findings("# B\n## Key Findings\n- TRENDnet flaw CVE-XXXX-XXXX is exploited.\n", R14)
-    assert n == 1 and "CVE-XXXX-XXXX not in the collected items" in out
-
 
 def test_recommendation_without_agent_is_marked():
     md = "# B\n## Platform Recommendations\n- Consider defensive investment strategies.\n- Agent-01: OSINT on bostonscientific.com\n"
@@ -200,35 +167,7 @@ def _crit(**kw):
     return base
 
 
-def test_item_mentioned_tolerates_spelling_variants():
-    filer = _crit(title="(SEC 8-K) Standard Nuclear, Inc. (STDN) - cybersecurity incident", entity="Standard Nuclear, Inc. (STDN)", track="sec")
-    victim = _crit(title="(RANSOMWARE) INCRANSOM -> Brit Ltd / Brit Insurance (britinsurance.com) (GB)",
-                   victim="Brit Ltd / Brit Insurance (britinsurance.com)", group="INCRANSOM", track="ransomware")
-    assert rb.item_mentioned("**[CRITICAL] [SEC] STANDARD NUCLEAR, INC./STDN/**: filed an 8-K", filer)
-    assert rb.item_mentioned("- **Brit Ltd** (UK): victim of INCRANSOM", victim)
-    assert rb.item_mentioned("see www.britinsurance.com", victim)
-    assert not rb.item_mentioned("INCRANSOM is active", victim)          # the group does not cover a victim
-    assert not rb.item_mentioned("Standard Chartered reported a breach", filer)
 
-
-def test_ensure_findings_does_not_reappend_named_items():
-    filer = _crit(title="(SEC 8-K) Elmet Group Co. (ELMT) - cybersecurity incident", entity="Elmet Group Co. (ELMT)", track="sec")
-    md = "# T\n## Key Findings\n- **[CRITICAL] [SEC] ELMET GROUP CO/ELMT/**: filed an 8-K.\n"
-    assert "_Platform:" not in rb.ensure_findings(md, [filer])
-
-
-def test_active_agent_at_third_party_is_removed():
-    victim = _crit(title="(RANSOMWARE) INCRANSOM -> Brit Ltd / Brit Insurance (britinsurance.com) (GB)",
-                   victim="Brit Ltd / Brit Insurance (britinsurance.com)", track="ransomware")
-    md = ("# T\n## Platform Recommendations\n"
-          "- Recommend Agent-02 to investigate whether any systems within Brit Ltd / Brit Insurance are compromised.\n"
-          "- Recommend Agent-02 conduct a CVE analysis of the victim systems.\n"
-          "- Run Agent-01 against britinsurance.com for passive OSINT.\n"
-          "- Run Agent-02 against 10.0.0.5 in the operator's lab.\n")
-    out = rb.check_recommendations(md, [victim])
-    assert out.count("Platform removed a recommendation") == 2
-    assert "investigate whether any systems within" not in out
-    assert "Run Agent-01 against britinsurance.com" in out and "Run Agent-02 against 10.0.0.5" in out
 
 
 OH = [{"title": "[OHLCV] NVDA (NVIDIA)", "summary": "NVDA $150.49 (+0.80%, small move) | RSI: 38 (neutral) | BB %B: 28"},
@@ -290,23 +229,8 @@ def test_placeholder_rule_keeps_content():
     assert "## Patents" not in out and "## Geo" not in out
 
 
-GROUND = [{"title": "[RANSOMWARE] INCRANSOM → Brit Ltd (GB)", "score": 90, "victim": "Brit Ltd", "group": "INCRANSOM",
-           "summary": "Insurance company listed on the INCRANSOM leak site"}]
 
 
-def test_stale_victim_next_to_a_real_group_is_flagged():
-    out, n = rb.ground_findings("# B\n## Key Findings\n- SternKlinik listed by INCRANSOM.\n", GROUND)
-    assert n == 1 and "SternKlinik".lower() in out.lower() and "not in the collected items" in out
-
-
-def test_group_level_finding_is_supported():
-    out, n = rb.ground_findings("# B\n## Key Findings\n- INCRANSOM listed an insurance company.\n", GROUND)
-    assert n == 0
-
-
-def test_vague_finding_is_marked():
-    out, n = rb.ground_findings("# B\n## Key Findings\n- Threat activity remains elevated.\n", GROUND)
-    assert n == 1 and "names no collected item" in out
 
 
 def test_temper_touches_only_the_small_ticker_clause():
@@ -325,3 +249,17 @@ def test_one_letter_ticker_needs_a_clear_form():
 
 def test_platform_builds_a_report_when_the_model_wrote_none():
     assert "platform" in rb.NO_MODEL_REPORT and "no report" in rb.NO_MODEL_REPORT
+
+
+
+
+
+def test_joined_bullets_are_split():
+    md = ("## Key Findings\n"
+          "- **Five9, Inc (FIVN)**: Filed an 8-K on a data breach.\\- **QDM International Inc (QDMI)**: Filed an 8-K.\n"
+          "- **Samlut & Company, P.A.** (US): Critical victim. - **Cinelandia S.p.A**: Critical victim.\n"
+          "- Prices fell - **not** a crash.\n")
+    out = rb.split_joined_bullets(md).splitlines()
+    assert out[1:5] == ["- **Five9, Inc (FIVN)**: Filed an 8-K on a data breach.", "- **QDM International Inc (QDMI)**: Filed an 8-K.",
+                        "- **Samlut & Company, P.A.** (US): Critical victim.", "- **Cinelandia S.p.A**: Critical victim."]
+    assert out[5] == "- Prices fell - **not** a crash."

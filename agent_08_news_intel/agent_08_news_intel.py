@@ -42,6 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import react_guard
 import report_builder
 import replay
+import normalize
+import facts
 from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import llm_config  # noqa: E402
 import webhook_guard
@@ -303,7 +305,7 @@ def collect_cisa_kev(lookback_hours: int) -> list[dict]:
             desc     = v.get("shortDescription", "")
             items.append({
                 "title":   f"[KEV] {cve_id} - {vendor} {product}",
-                "url":     f"https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+                "url":     "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
                 "summary": desc[:500],
                 "source":  "CISA KEV",
                 "date":    date_added.isoformat() if date_added else "",
@@ -542,7 +544,8 @@ def deduplicate(items: list[dict]) -> list[dict]:
 
 def score_and_filter(items: list[dict], max_items: int = MAX_ITEMS_FOR_LLM) -> list[dict]:
     """Score, deduplicate, and filter to top N most relevant items."""
-    replay.save_fixture(AGENT_ID, items)
+    replay.save_fixture(AGENT_ID, items)                  # fixtures keep the items as collected
+    items = [normalize.normalize_item(i) for i in items]  # current cleaning rules, live and replay
     deduped = deduplicate(items)
     for item in deduped:
         item["score"] = score_item(item)
@@ -590,8 +593,9 @@ def tool_rag_lookup(query: str) -> str:
     cprint(C_TOOL, f"  [RAG_LOOKUP] {query[:60]}")
     import sys
     sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
-    from rag_mysql import rag_lookup
-    return rag_lookup(query)
+    from rag_mysql import rag_lookup, lookup_many
+    return facts.guarded_lookup([str(query or "")], CURRENT_ITEMS,
+                                lambda ts: rag_lookup(ts[0]) if len(ts) == 1 else lookup_many(ts))
 
 
 def tool_rag_ingest(text: str, doc_id: str | None = None) -> str:
@@ -657,6 +661,7 @@ TOOL_NAMES = ("rag_lookup", "extract_iocs", "rag_ingest", "file_write")
 
 
 def dispatch_tool(name: str, params: dict) -> str:
+    replay.tick(name)
     if replay.ACTIVE and name in replay.SIDE_EFFECT_TOOLS:
         return replay.skipped(name)
     if name == "rag_lookup":
@@ -765,7 +770,8 @@ Conclude with:
   FINAL: <one-paragraph executive summary for the operator>
 
 Your analysis workflow:
-  1. For any CRITICAL or HIGH item you don't recognize, call rag_lookup to check the KB.
+  1. The knowledge base was already checked for the CVEs and names of the CRITICAL and HIGH items (below the
+     items). Call rag_lookup only for another term you need.
   2. Call extract_iocs on any item containing IP addresses, domain names, or hash values.
   3. Compose the full intelligence report (in FINAL or as content for file_write).
   4. Call rag_ingest with the complete brief (so other agents can access it).
@@ -801,7 +807,8 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
     messages = [
         {"role": "system",  "content": system_prompt},
         {"role": "user",
-         "content": f"Here are the {len(scored_items)} scored intelligence items:\n\n{formatted}\n\nBegin analysis."},
+         "content": f"Here are the {len(scored_items)} scored intelligence items:\n\n{formatted}\n\n"
+                    f"{facts.knowledge_block(scored_items)}\n\nBegin analysis."},
     ]
 
     iteration      = 0
@@ -812,6 +819,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
 
     while iteration < MAX_ITERATIONS:
         iteration += 1
+        replay.tick("iteration")
         if react_guard.near_limit(iteration, MAX_ITERATIONS, report_done):
             cprint(C_WARN, "  [GUARD] two steps left without a report: asking for file_write")
             messages.append({"role": "user", "content": react_guard.WRITE_NOW})
@@ -855,7 +863,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
         messages.append({"role": "user", "content": f"OBSERVATION: {observation}"})
 
     else:
-        cprint(C_WARN, f"\n[!] Max iterations reached.")
+        cprint(C_WARN, "\n[!] Max iterations reached.")
         final_output = "[Agent-08] Analysis complete. See report in reports/ directory."
 
     # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes.
@@ -879,7 +887,7 @@ def run_pipeline(lookback_hours: int = DEFAULT_LOOKBACK_HOURS,
                  enabled_tracks: set | None = None) -> str:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     cprint(C_HEAD, f"\n{'='*64}")
-    cprint(C_HEAD, f"  AGENT-08 - NEWS INTEL")
+    cprint(C_HEAD, "  AGENT-08 - NEWS INTEL")
     cprint(C_HEAD, f"  Lookback : {lookback_hours}h  |  Started : {ts}")
     cprint(C_HEAD, f"{'='*64}")
 

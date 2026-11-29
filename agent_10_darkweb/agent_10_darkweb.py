@@ -52,6 +52,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import react_guard
 import report_builder
 import replay
+import normalize
+import facts
 from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import llm_config  # noqa: E402
 import webhook_guard
@@ -354,6 +356,16 @@ def _pick(d: dict, *names: str) -> str:
     return ""
 
 
+def _victim_site(v: dict) -> str:
+    """The victim's own website or domain from a ransomware.live record; never a page of ransomware.live
+    itself (tools/normalize.clean_site: a site may not be the source's own host)."""
+    for n in ("website", "domain", "url"):
+        site = normalize.clean_site(v.get(n), "https://www.ransomware.live/")
+        if site:
+            return site
+    return ""
+
+
 def collect_ransomware(lookback_hours: int) -> list[dict]:
     """Recent victims from ransomware.live plus one profile item per group seen among them.
     One request per run (the free tier allows 1 per minute per endpoint)."""
@@ -374,7 +386,7 @@ def collect_ransomware(lookback_hours: int) -> list[dict]:
         group   = _pick(v, "group", "group_name", "gang") or "Unknown"
         country = _pick(v, "country")
         sector  = _pick(v, "activity", "sector")
-        website = _pick(v, "website", "domain", "url")
+        website = _victim_site(v)
         desc    = _strip_html(_pick(v, "description", "summary"))[:400]
 
         victim_l = victim.lower()
@@ -382,7 +394,7 @@ def collect_ransomware(lookback_hours: int) -> list[dict]:
         items.append({
             "title":   f"[RANSOMWARE] {group.upper()} → {victim} ({country})",
             "url":     f"https://www.ransomware.live/group/{urllib.parse.quote(group.lower())}",
-            "summary": f"Sector: {sector} | Domain: {website} | {desc}",
+            "summary": f"Sector: {sector} | " + (f"Domain: {website} | " if website else "") + desc,
             "source":  "ransomware.live",
             "date":    published.isoformat() if published else "",
             "track":   "ransomware",
@@ -672,7 +684,8 @@ def deduplicate(items: list[dict]) -> list[dict]:
 
 def score_and_filter(items: list[dict],
                       max_items: int = MAX_ITEMS_FOR_LLM) -> list[dict]:
-    replay.save_fixture(AGENT_ID, items)
+    replay.save_fixture(AGENT_ID, items)                  # fixtures keep the items as collected
+    items = [normalize.normalize_item(i) for i in items]  # current cleaning rules, live and replay
     deduped = deduplicate(items)
     for item in deduped:
         item["score"] = score_item(item)
@@ -745,13 +758,9 @@ def tool_rag_lookup(query) -> str:
     from rag_mysql import rag_lookup
     terms = _as_terms(query)
     cprint(C_TOOL, f"  [RAG_LOOKUP] {len(terms)} term(s): {', '.join(terms)[:80]}")
-    if len(terms) <= 1:
-        return rag_lookup(terms[0] if terms else "")
-    parts = []
-    for t in terms:
-        res = rag_lookup(t, n_results=1)
-        parts.append(f"- {t}: " + ("no earlier notes (not a sign that it is new)" if "Not in knowledge base" in res else res.split(":\n", 1)[-1][:300]))
-    return "[RAG_LOOKUP] " + str(len(terms)) + " names checked:\n" + "\n".join(parts)
+    from rag_mysql import lookup_many
+    return facts.guarded_lookup(terms, CURRENT_ITEMS,
+                                lambda ts: rag_lookup(ts[0]) if len(ts) == 1 else lookup_many(ts))
 
 
 def tool_rag_ingest(text: str, doc_id: str | None = None) -> str:
@@ -828,6 +837,7 @@ TOOL_NAMES = ("extract_iocs", "rag_lookup", "rag_ingest", "update_threat_actor",
 
 
 def dispatch_tool(name: str, params: dict) -> str:
+    replay.tick(name)
     if replay.ACTIVE and name in replay.SIDE_EFFECT_TOOLS:
         return replay.skipped(name)
     if name == "extract_iocs":
@@ -962,9 +972,11 @@ Conclude with:
   FINAL: <one-paragraph executive summary for the operator>
 
 Analysis workflow (about five tool calls in total; never one call per name):
-  1. ONE rag_lookup with "query" as a JSON list of every group and CRITICAL victim in the data.
+  1. The knowledge base was already checked for every group and victim (below the items). Call rag_lookup
+     only for another name you need, as ONE call with a JSON list.
   2. Only if an item contains wallets, hashes, .onion addresses or credentials: ONE extract_iocs with that text.
-  3. ONE update_threat_actor with "profiles": a JSON list covering every active ransomware group.
+  3. The platform records each group's facts (victims, sectors, countries, dates) itself. Call
+     update_threat_actor only to add analysis notes, as ONE call with "profiles": [{"name", "data"}].
   4. Call file_write with the report (analysis sections, see below).
   5. Call rag_ingest with the executive summary, then FINAL.
 
@@ -983,7 +995,7 @@ Threat-nexus rules:
 Rules:
   1. Do not repeat a tool call with identical parameters.
   2. Discuss every CRITICAL item in Key Findings (the item list itself is added by the platform).
-  3. One update_threat_actor call whose profiles list covers every distinct ransomware group in the data.
+  3. At most one update_threat_actor call (notes only; the facts are recorded by the platform).
   4. Platform Recommendations must name the specific agent and target.
   4b. Agent-02 and Agent-05 act only on targets the operator is authorised to test (own assets); never recommend them against a company, victim or filer named in the items.
   5. Report filename: DARKWEB_{ts.replace('-','').replace(':','').replace(' ','_')[:15]}.md
@@ -1007,7 +1019,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
         {"role": "user",
          "content": (
              f"Here are the {len(scored_items)} scored dark web intelligence items:\n\n"
-             f"{formatted}\n\nBegin analysis."
+             f"{formatted}\n\n{facts.knowledge_block(scored_items)}\n\nBegin analysis."
          )},
     ]
 
@@ -1019,6 +1031,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
 
     while iteration < MAX_ITERATIONS:
         iteration += 1
+        replay.tick("iteration")
         if react_guard.near_limit(iteration, MAX_ITERATIONS, report_done):
             cprint(C_WARN, "  [GUARD] two steps left without a report: asking for file_write")
             messages.append({"role": "user", "content": react_guard.WRITE_NOW})
@@ -1094,6 +1107,16 @@ def _finalize_report(ev: dict | None, ts_status: dict, mappings: list[dict],
     all_maps = mappings + llm_maps
     run_id = ev["run_id"] if ev else None
 
+    # every group in the items gets its profile row and facts from code, not from the model (lab result-018:
+    # an empty profiles list left HYFLOCK out); the row then also receives its ATT&CK techniques below
+    if not replay.ACTIVE:
+        try:
+            from rag_mysql import record_actor_facts
+            for group, f in facts.group_facts(CURRENT_ITEMS).items():
+                record_actor_facts(group, {**f, "run_id": run_id}, facts.facts_markdown(group, f))
+        except Exception as e:
+            cprint(C_WARN, f"[ACTOR_FACTS] skipped: {e}")
+
     for subject, tids in attack_map.techniques_by_subject([m for m in all_maps if m["confidence"] == "high"]).items():
         detail = [{"id": m["technique_id"], "name": m["technique"], "source": m["source"],
                    "confidence": m["confidence"]} for m in all_maps if m["subject"] == subject]
@@ -1132,7 +1155,7 @@ def run_pipeline(lookback_hours: int = DEFAULT_LOOKBACK_HOURS,
                  tor_enabled: bool = False) -> str:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     cprint(C_HEAD, f"\n{'='*64}")
-    cprint(C_HEAD, f"  AGENT-10 - DARK WEB MONITOR")
+    cprint(C_HEAD, "  AGENT-10 - DARK WEB MONITOR")
     cprint(C_HEAD, f"  Lookback : {lookback_hours}h  |  Started : {ts}")
     cprint(C_HEAD, f"  Transport: {'Tor + Clearnet' if tor_enabled else 'Clearnet only'}")
     cprint(C_HEAD, f"{'='*64}")

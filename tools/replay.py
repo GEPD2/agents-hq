@@ -12,6 +12,8 @@ and reports go to reports/replay/ with a sidecar <report>.items.json holding the
 
 import json
 import os
+import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +25,8 @@ MAX_FIXTURES_PER_AGENT = 30
 
 ACTIVE = False          # set by an agent's --replay; checked by its dispatch and pipeline
 SOURCE = ""             # fixture file name of the active replay
+STARTED = 0.0           # monotonic start of the active replay
+STATS: Counter = Counter()   # iterations and tool calls of the active replay (lab result-019: wall time varied 3x)
 
 
 def save_fixture(agent_id: str, items: list[dict], meta: dict | None = None) -> Path | None:
@@ -55,9 +59,10 @@ def load_fixture(path: str) -> dict:
 
 def start(path: str) -> dict:
     """Enter replay mode for this process and return the fixture."""
-    global ACTIVE, SOURCE
+    global ACTIVE, SOURCE, STARTED
     fx = load_fixture(path)
-    ACTIVE, SOURCE = True, Path(fx["_path"]).name
+    ACTIVE, SOURCE, STARTED = True, Path(fx["_path"]).name, time.monotonic()
+    STATS.clear()
     REPLAY_DIR.mkdir(parents=True, exist_ok=True)
     return fx
 
@@ -66,11 +71,26 @@ def skipped(tool: str) -> str:
     return f"[REPLAY] {tool} not stored (replay runs have no side effects)"
 
 
+def tick(name: str) -> None:
+    """Count one loop iteration or tool call (replay only)."""
+    if ACTIVE:
+        STATS[name] += 1
+
+
+def run_stats() -> dict:
+    """Wall time, iterations, tool calls and the LLM settings of the active replay, to see what drives timing."""
+    import llm_config
+    return {"wall_s": round(time.monotonic() - STARTED, 1) if STARTED else None,
+            "iterations": STATS.get("iteration", 0),
+            "tools": {k: v for k, v in sorted(STATS.items()) if k != "iteration"},
+            "num_ctx": llm_config.NUM_CTX, "num_predict": llm_config.NUM_PREDICT}
+
+
 def write_sidecar(report_path, scored_items: list[dict]) -> None:
-    """The scored items next to a replay report, for the scorecard."""
+    """The scored items next to a replay report, for the scorecard, with the run's timing."""
     if not ACTIVE or not report_path:
         return
     p = Path(report_path)
     p.with_name(p.name + ".items.json").write_text(
-        json.dumps({"fixture": SOURCE, "items": scored_items}, ensure_ascii=False, default=str, indent=1),
-        encoding="utf-8")
+        json.dumps({"fixture": SOURCE, "run": run_stats(), "items": scored_items}, ensure_ascii=False, default=str,
+                   indent=1), encoding="utf-8")

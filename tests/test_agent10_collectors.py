@@ -142,3 +142,9 @@ def test_profiles_accept_group_and_reject_unknown(monkeypatch):
     out = agent10.dispatch_tool("update_threat_actor", {"profiles": [{"group": "INCRANSOM", "victims": ["Brit Ltd"]},
                                                                      {"name": "unknown", "data": "x"}, {"data": "no name"}]})
     assert saved == ["INCRANSOM"] and "2 skipped" in out
+
+
+def test_victim_site_never_takes_the_ransomware_live_page():
+    assert agent10._victim_site({"url": "https://www.ransomware.live/id/Q2luZWxh"}) == ""
+    assert agent10._victim_site({"website": "britinsurance.com", "url": "https://www.ransomware.live/id/x"}) == "britinsurance.com"
+    assert agent10._victim_site({"domain": "", "url": "https://acme.example/"}) == "https://acme.example/"
