@@ -9,9 +9,13 @@ import urllib.request
 NUM_CTX = int(os.environ.get("LLM_NUM_CTX", "12288"))
 from pathlib import Path
 
-OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "localhost")
+# Mirrors tools/llm_config.py (the website image has no tools/); tests/test_llm_config.py checks they agree.
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "127.0.0.1")
 OLLAMA_PORT = int(os.environ.get("OLLAMA_PORT", "11434"))
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:14b")
+DEFAULT_AGENT_MODEL = "qwen2.5:14b"
+DEFAULT_RAG_MODEL = "phi3:mini"
+# the same fallback the agents use: AGENT_MODEL from the root .env, else the built-in default
+OLLAMA_MODEL = os.environ.get("AGENT_MODEL") or os.environ.get("OLLAMA_MODEL") or DEFAULT_AGENT_MODEL
 # Same choice file the agents read (tools/llm_config.py); written from Settings > LLM model.
 LLM_CONFIG = Path(os.environ.get("AGENTS_BASE_DIR", "/agents-hq")) / "runtime" / "config" / "llm.json"
 _NAME_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,128}$")

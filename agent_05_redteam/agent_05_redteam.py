@@ -33,12 +33,14 @@ Usage:
   python3 agent_05_redteam.py --n8n-server
 """
 
-import sys, json, subprocess, argparse, re, os, time
+import sys, json, subprocess, argparse, re, os
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from llm_config import require_loaded, call_options, CallGuard, NUM_CTX
+import llm_config  # noqa: E402
+from safe_write import write_report  # noqa: E402
 import react_guard
 import webhook_guard
 from event_log import logged_run, tee_stdout
@@ -46,9 +48,9 @@ from event_log import logged_run, tee_stdout
 AGENT_ID = "05"
 
 # Config
-OLLAMA_HOST      = "localhost"
-OLLAMA_PORT      = 11434
-AGENT_MODEL_DEFAULT      = "qwen2.5:14b"   # used only when nothing is chosen (see tools/llm_config.py)
+OLLAMA_HOST      = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT      = llm_config.OLLAMA_PORT
+AGENT_MODEL_DEFAULT      = llm_config.DEFAULT_AGENT_MODEL   # used only when nothing is chosen
 REPORTS_DIR      = Path(__file__).parent.parent / "reports"
 N8N_WEBHOOK_PORT = int(os.environ.get("N8N_WEBHOOK_PORT", "8763"))
 MAX_ITERATIONS   = 25
@@ -85,8 +87,6 @@ def load_env():
 
 load_env()
 
-# Safe vs Offensive tool classification
-SAFE_TOOLS = {"searchsploit", "file_write", "rag_lookup", "advisory_note"}
 
 
 # HUMAN APPROVAL GATE
@@ -240,12 +240,11 @@ def tool_rag_lookup(query: str) -> str:
 
 
 def tool_file_write(filename: str, content: str) -> str:
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r'[^\w\-_\.]', '_', filename)
-    if not safe.endswith(('.md', '.txt')):
-        safe += '.md'
-    path = REPORTS_DIR / safe
-    path.write_text(content, encoding='utf-8')
+    # the name comes from the LLM: confined to reports/, REDTEAM_ prefix forced (tools/safe_write.py)
+    try:
+        path = write_report(REPORTS_DIR, filename, content, "REDTEAM_")
+    except ValueError as e:
+        return f"[FILE_WRITE] Refused: {e}"
     cprint(C_TOOL, f"  [FILE] Saved: {path}")
     return f"[FILE_WRITE] Saved: {path}"
 

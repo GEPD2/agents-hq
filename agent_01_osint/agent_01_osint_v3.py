@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AGENTS-HQ - Agent-01 OSINT Intelligence Agent v2
+AGENTS-HQ - Agent-01 OSINT Intelligence Agent v3
 Full-spectrum autonomous open-source intelligence platform
 
 Scan Modes:
@@ -35,23 +35,25 @@ Intelligence Sources:
   exiftool      - EXIF/GPS extraction from images
 
 Usage:
-  python3 agent_01_osint_v2.py --target example.com --mode fast
-  python3 agent_01_osint_v2.py --target 93.184.216.34 --mode deep
-  python3 agent_01_osint_v2.py --target user@example.com --mode adaptive
-  python3 agent_01_osint_v2.py --target "Acme Corp" --mode insane
-  python3 agent_01_osint_v2.py --target +306912345678 --mode fast
-  python3 agent_01_osint_v2.py --image photo.jpg --mode deep
-  python3 agent_01_osint_v2.py --interactive
-  python3 agent_01_osint_v2.py --n8n-server
+  python3 agent_01_osint_v3.py --target example.com --mode fast
+  python3 agent_01_osint_v3.py --target 93.184.216.34 --mode deep
+  python3 agent_01_osint_v3.py --target user@example.com --mode adaptive
+  python3 agent_01_osint_v3.py --target "Acme Corp" --mode insane
+  python3 agent_01_osint_v3.py --target +306912345678 --mode fast
+  python3 agent_01_osint_v3.py --image photo.jpg --mode deep
+  python3 agent_01_osint_v3.py --interactive
+  python3 agent_01_osint_v3.py --n8n-server
 """
 
 import sys, json, subprocess, argparse, requests, re, os
-import struct, socket, time
+import socket
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from llm_config import agent_model, require_loaded, call_options, CallGuard, NUM_CTX
+import llm_config  # noqa: E402
+from safe_write import write_report  # noqa: E402
 import react_guard
 import webhook_guard
 from event_log import logged_run, tee_stdout
@@ -59,9 +61,9 @@ from event_log import logged_run, tee_stdout
 AGENT_ID = "01"
 
 # Config
-OLLAMA_HOST    = "localhost"
-OLLAMA_PORT    = 11434
-AGENT_MODEL_DEFAULT    = "qwen2.5:14b"   # used only when nothing is chosen (see tools/llm_config.py)
+OLLAMA_HOST    = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT    = llm_config.OLLAMA_PORT
+AGENT_MODEL_DEFAULT    = llm_config.DEFAULT_AGENT_MODEL   # used only when nothing is chosen
 REPORTS_DIR    = Path(__file__).parent.parent / "reports"
 TIMEOUT_WEB    = 25
 TIMEOUT_DNS    = 10
@@ -159,8 +161,6 @@ C_OBS    = "\033[38;5;82m"
 C_WARN   = "\033[38;5;196m"
 C_ACT    = "\033[38;5;226m"
 C_INFO   = "\033[38;5;51m"
-C_MODE   = "\033[38;5;201m"
-C_INSANE = "\033[38;5;196m"
 C_RESET  = "\033[0m"
 
 MODE_COLORS = {
@@ -283,7 +283,7 @@ def tool_cert_search(target):
         r = requests.get(f"https://crt.sh/?q=%.{domain}&output=json",
                         timeout=TIMEOUT_WEB, headers={"User-Agent": "AGENTS-HQ/2.0"})
         data = r.json()
-        subdomains, orgs, issuers = set(), set(), set()
+        subdomains, issuers = set(), set()
         for cert in data:
             for sub in cert.get("name_value","").split('\n'):
                 sub = sub.strip().lstrip('*.')
@@ -1056,9 +1056,9 @@ def tool_file_write_and_ingest(target, content, mode):
     ts = datetime.now().strftime('%Y%m%d_%H%M')
     safe = re.sub(r'[^\w\-_\.]', '_', target)
     filename = f"osint_{mode}_{safe}_{ts}.md"
-    filepath = REPORTS_DIR / filename
     try:
-        filepath.write_text(content, encoding='utf-8')
+        # confined to reports/, prefix forced, JSON-escaped content repaired (tools/safe_write.py)
+        filepath = write_report(REPORTS_DIR, filename, content, "osint_")
         cprint(C_TOOL, f"  [FILE] Saved: {filepath}")
         result = f"[FILE_WRITE] Saved: {filepath}"
     except Exception as e:
@@ -1325,7 +1325,7 @@ TOOLS = {
 
 def dispatch_tool(name, inp, target, mode):
     # FILE_WRITE, file-write, fileWrite ... all mean file_write (react_guard.canonical_tool)
-    name = react_guard.canonical_tool(name, [*TOOLS, "file_write"]) or name.strip().lower()
+    name = react_guard.canonical_tool(name, list(TOOLS)) or name.strip().lower()
     if name == "file_write":
         return tool_file_write_and_ingest(target, inp, mode)
     if name not in TOOLS:
@@ -1356,13 +1356,8 @@ Mode: {mode.upper()} - {MODE_LABELS.get(mode, mode)}
 
 {mode_instructions.get(mode, '')}
 
-AVAILABLE TOOLS (23 total):
-  whois, dns_lookup, cert_search, shodan_lookup, greynoise_lookup,
-  censys_lookup, virustotal_lookup, threatfox_lookup, otx_lookup,
-  urlscan_lookup, wayback_lookup, bgp_lookup, reverse_ip, asn_lookup,
-  securitytrails_lookup, ipinfo_lookup, abuseipdb_lookup,
-  email_harvest, phone_lookup, image_intel, web_search,
-  spiderfoot_scan, file_write, python_exec
+AVAILABLE TOOLS ({len(TOOLS)} total):
+  {', '.join(TOOLS)}
 
 WORKFLOW FOR THIS TARGET ({target_type.upper()}, {mode.upper()} mode):
 {wf_str}
@@ -1684,13 +1679,13 @@ def main():
   insane   - 60 steps  - scorched earth dossier
 
 Examples:
-  python3 agent_01_osint_v2.py --target example.com --mode fast
-  python3 agent_01_osint_v2.py --target 8.8.8.8 --mode deep
-  python3 agent_01_osint_v2.py --target user@corp.com --mode adaptive
-  python3 agent_01_osint_v2.py --target "Acme Corp" --mode insane
-  python3 agent_01_osint_v2.py --target +306912345678 --mode fast
-  python3 agent_01_osint_v2.py --image photo.jpg --mode deep
-  python3 agent_01_osint_v2.py --n8n-server
+  python3 agent_01_osint_v3.py --target example.com --mode fast
+  python3 agent_01_osint_v3.py --target 8.8.8.8 --mode deep
+  python3 agent_01_osint_v3.py --target user@corp.com --mode adaptive
+  python3 agent_01_osint_v3.py --target "Acme Corp" --mode insane
+  python3 agent_01_osint_v3.py --target +306912345678 --mode fast
+  python3 agent_01_osint_v3.py --image photo.jpg --mode deep
+  python3 agent_01_osint_v3.py --n8n-server
 
 .env keys (agent_01_osint/.env):
   SHODAN_API_KEY       shodan.io

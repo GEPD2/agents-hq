@@ -116,8 +116,6 @@ async def stream_agent(agent_id: str, job_id: Optional[str] = None):
     if agent_id not in AGENTS:
         raise HTTPException(status_code=404, detail="Agent not found")
 
-    agent = AGENTS[agent_id]
-
     async def _generate():
         if job_id:
             async for chunk in stream_job(job_id):

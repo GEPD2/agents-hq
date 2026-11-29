@@ -131,7 +131,8 @@ def test_old_stop_mark_does_not_cancel_new_call(cfg):
 
 
 def test_gen_options_cap_reply_length():
-    assert llm_config.GEN_OPTIONS["num_predict"] <= 2048
+    # capped, and leaves at least two thirds of the window for the prompt
+    assert 2048 <= llm_config.GEN_OPTIONS["num_predict"] <= llm_config.NUM_CTX // 3
     assert llm_config.GEN_OPTIONS["repeat_penalty"] > 1.0
 
 
@@ -149,3 +150,23 @@ def test_one_context_window_everywhere():
 def test_agent_temperature_is_low():
     # agents 07-10 ran at the model default (~0.6-0.7); figures drifted from the items (lab audit 2026-11-28)
     assert llm_config.GEN_OPTIONS["temperature"] <= 0.2
+
+
+def test_website_mirrors_llm_config():
+    """The website image has no tools/, so it keeps a copy of these values; they must not drift."""
+    import re
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "website" / "services" / "ollama.py").read_text(encoding="utf-8")
+    assert f'DEFAULT_AGENT_MODEL = "{llm_config.DEFAULT_AGENT_MODEL}"' in src
+    assert f'DEFAULT_RAG_MODEL = "{llm_config.DEFAULT_RAG_MODEL}"' in src
+    assert re.search(r'LLM_NUM_CTX", "(\d+)"', src).group(1) == str(llm_config.NUM_CTX)
+    assert 'OLLAMA_HOST", "127.0.0.1"' in src and llm_config.OLLAMA_HOST == "127.0.0.1"
+
+
+def test_agents_take_address_and_default_model_from_llm_config():
+    import re
+    from pathlib import Path
+    for f in Path(__file__).resolve().parent.parent.glob("agent_*/*.py"):
+        src = f.read_text(encoding="utf-8")
+        assert not re.search(r'^OLLAMA_HOST\s*=\s*"', src, re.M), f.name
+        assert not re.search(r'^(AGENT|RAG)_MODEL_DEFAULT\s*=\s*"', src, re.M), f.name

@@ -114,7 +114,7 @@ def test_payload_caps_reply_and_stops_at_observation(monkeypatch):
         return Resp()
     monkeypatch.setattr(agent10.urllib.request, "urlopen", fake)
     assert agent10.ollama_call([{"role": "user", "content": "x"}], stream=False).startswith("THOUGHT")
-    assert sent["options"]["num_predict"] <= 2048 and "OBSERVATION:" in sent["options"]["stop"]
+    assert sent["options"]["num_predict"] <= sent["options"]["num_ctx"] // 3 and "OBSERVATION:" in sent["options"]["stop"]
     assert sent["keep_alive"] == -1
 
 
@@ -130,7 +130,7 @@ def test_batched_lookup_and_profiles(monkeypatch):
     monkeypatch.setattr(rag_mysql, "rag_lookup", lambda q, n_results=3: asked.append(q) or "[RAG_LOOKUP] Not in knowledge base - new intelligence.")
     monkeypatch.setattr(rag_mysql, "rag_ingest_threat_actor", lambda n, d: saved.append(n) or f"[UPDATE_TA] Upserted profile for {n}")
     out = agent10.dispatch_tool("rag_lookup", {"query": ["Qilin", "Akira"]})
-    assert asked == ["Qilin", "Akira"] and "2 names checked" in out and "no prior context" in out
+    assert asked == ["Qilin", "Akira"] and "2 names checked" in out and "no earlier notes (not a sign that it is new)" in out
     out = agent10.dispatch_tool("update_threat_actor", {"profiles": [{"name": "Qilin", "data": "x"}, {"name": "Akira", "data": "y"}]})
     assert saved == ["Qilin", "Akira"] and "2 profile(s) written" in out
 

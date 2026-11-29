@@ -35,7 +35,7 @@ Usage:
   python3 agent_07_crypto.py --n8n-server
 """
 
-import sys, json, subprocess, argparse, re, os, time, math, struct
+import sys, json, subprocess, argparse, re, os, math
 from datetime import datetime, timezone
 from pathlib import Path
 from collections import Counter
@@ -45,6 +45,7 @@ import threading
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import react_guard
 from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
+import llm_config  # noqa: E402
 import webhook_guard
 from event_log import log_event, logged_run, tee_stdout
 from safe_write import write_report
@@ -52,9 +53,9 @@ from safe_write import write_report
 AGENT_ID = "07"
 
 # Config
-OLLAMA_HOST      = "localhost"
-OLLAMA_PORT      = 11434
-AGENT_MODEL_DEFAULT      = "qwen2.5:14b"   # used only when nothing is chosen (see tools/llm_config.py)
+OLLAMA_HOST      = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT      = llm_config.OLLAMA_PORT
+AGENT_MODEL_DEFAULT      = llm_config.DEFAULT_AGENT_MODEL   # used only when nothing is chosen
 REPORTS_DIR      = Path(__file__).parent.parent / "reports"
 N8N_WEBHOOK_PORT = int(os.environ.get("N8N_WEBHOOK_PORT", "8767"))
 MAX_ITERATIONS   = 20
@@ -71,9 +72,7 @@ C_PHASE  = "\033[38;5;39m"    # blue       - phase headers
 C_TOOL   = "\033[38;5;226m"   # yellow     - tool calls
 C_OBS    = "\033[38;5;82m"    # green      - observations
 C_THINK  = "\033[38;5;244m"   # grey       - LLM thinking
-C_ACT    = "\033[38;5;39m"    # blue       - LLM output
 C_WARN   = "\033[38;5;196m"   # red        - warnings
-C_CRIT   = "\033[38;5;201m"   # magenta    - critical findings
 C_RESET  = "\033[0m"
 
 def cprint(color, text, end="\n"):
@@ -956,6 +955,7 @@ def react_loop(target: str, mode: str, wordlist: str) -> str:
         cprint(C_PHASE, f"\nIteration {iteration}/{MAX_ITERATIONS} ")
         cprint(C_THINK, "  [LLM] Thinking...")
 
+        react_guard.compact_history(messages)   # old steps shrink; system + items stay whole
         response = react_guard.first_step(ollama_call(messages, stream=True))
         messages.append({"role": "assistant", "content": response})
 

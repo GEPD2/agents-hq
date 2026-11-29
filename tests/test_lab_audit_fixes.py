@@ -44,3 +44,8 @@ def test_prompts_never_send_agent02_at_third_parties():
         assert "Agent-02 CVE recon on their" not in src, rel
         assert "Agent-02 full CVE/exploit scan" not in src, rel
         assert "authorised to test (own assets)" in src, rel
+
+
+def test_rag_miss_never_calls_a_subject_new():
+    src = (ROOT / "tools" / "rag_mysql.py").read_text(encoding="utf-8")
+    assert "- new intelligence." not in src and "This does not mean the " in src

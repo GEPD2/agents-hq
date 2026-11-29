@@ -38,6 +38,8 @@ from collections import Counter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from llm_config import agent_model, require_loaded, call_options, CallGuard, NUM_CTX
+import llm_config  # noqa: E402
+from safe_write import write_report  # noqa: E402
 import react_guard
 import webhook_guard
 from event_log import logged_run, tee_stdout
@@ -55,9 +57,9 @@ def _webhook_sample_path(target: str) -> str:
     return str(path)
 
 # Config
-OLLAMA_HOST      = "localhost"
-OLLAMA_PORT      = 11434
-AGENT_MODEL_DEFAULT      = "qwen2.5:14b"   # used only when nothing is chosen (see tools/llm_config.py)
+OLLAMA_HOST      = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT      = llm_config.OLLAMA_PORT
+AGENT_MODEL_DEFAULT      = llm_config.DEFAULT_AGENT_MODEL   # used only when nothing is chosen
 REPORTS_DIR      = Path(__file__).parent.parent / "reports"
 YARA_DIR         = Path(__file__).parent.parent / "yara"
 GHIDRA_PROJECTS  = Path(__file__).parent / "ghidra_projects"
@@ -369,7 +371,6 @@ def tool_vt_check(filepath_or_hash):
         mal   = stats.get("malicious", 0)
         sus   = stats.get("suspicious", 0)
         harm  = stats.get("harmless", 0)
-        undet = stats.get("undetected", 0)
         total = sum(stats.values())
 
         out = [f"[VIRUSTOTAL] {filename} ({sha256[:16]}...):"]
@@ -1144,9 +1145,8 @@ def tool_file_write(filepath, content, mode):
     ts   = datetime.now().strftime('%Y%m%d_%H%M')
     safe = re.sub(r'[^\w\-_\.]', '_', Path(filepath).name)
     filename = f"re_{mode}_{safe}_{ts}.md"
-    fpath    = REPORTS_DIR / filename
     try:
-        fpath.write_text(content, encoding='utf-8')
+        fpath = write_report(REPORTS_DIR, filename, content, "re_")   # tools/safe_write.py
         cprint(C_TOOL, f"  [FILE] Saved: {fpath}")
         return f"[FILE_WRITE] Saved: {fpath}"
     except Exception as e:
@@ -1170,7 +1170,7 @@ TOOLS = {
 
 def dispatch_tool(name, inp, target, mode):
     # FILE_WRITE, file-write, fileWrite ... all mean file_write (react_guard.canonical_tool)
-    name = react_guard.canonical_tool(name, [*TOOLS, "file_write", "rag_ingest"]) or name.strip().lower()
+    name = react_guard.canonical_tool(name, list(TOOLS)) or name.strip().lower()
     if name == "file_write":
         return tool_file_write(target, inp, mode)
     if name == "rag_ingest":
@@ -1200,10 +1200,8 @@ Mode: {mode.upper()} - {MODE_LABELS.get(mode, mode)}
 
 {mode_instructions.get(mode, '')}
 
-AVAILABLE TOOLS (10 total):
-  binary_info, hash_compute, vt_check, pe_analysis,
-  strings_extract, ioc_extract, ghidra_decompile,
-  function_map, yara_generate, rag_ingest, file_write
+AVAILABLE TOOLS ({len(TOOLS)} total):
+  {', '.join(TOOLS)}
 
 WORKFLOW FOR {mode.upper()} MODE:
 {wf_str}

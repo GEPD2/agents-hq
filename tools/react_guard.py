@@ -143,3 +143,32 @@ def near_limit(iteration: int, max_iterations: int, report_done: bool) -> bool:
     """True once, two steps before the limit, when no report exists yet (lab result-009: agents 08 and 09
     spent every iteration on one item each and never wrote the report)."""
     return not report_done and iteration == max_iterations - 2
+
+
+COMPACT_CHARS = 1200
+_BIG_PARAMS = re.compile(r'("(?:content|text|data)"\s*:\s*")((?:[^"\\]|\\.){%d,})(")' % COMPACT_CHARS)
+
+
+def compact_history(messages: list[dict], protect_first: int = 2, keep_last: int = 2,
+                    limit: int = COMPACT_CHARS) -> list[dict]:
+    """Shrink old steps in place so the prompt stays inside the context window (lab audit 2026-11-28, A2:
+    Agent-08 sent its full brief twice, rag_ingest then file_write, and passed 12288 tokens by step 5;
+    Ollama then drops the oldest messages, the items first). The system prompt and the items message
+    (protect_first) and the last steps (keep_last) are never touched. In older assistant replies a long
+    "content" / "text" / "data" string is replaced by its size; older observations are cut to `limit`."""
+    end = len(messages) - keep_last
+    for k in range(protect_first, max(protect_first, end)):
+        msg = messages[k]
+        text = msg.get("content") or ""
+        if len(text) <= limit or text.endswith(" omitted]"):       # short, or already compacted
+            continue
+        if msg.get("role") == "assistant":
+            text = _BIG_PARAMS.sub(lambda m: f'{m.group(1)}[{len(m.group(2))} chars, already sent]{m.group(3)}', text)
+            if len(text) > 4 * limit:
+                text = text[:limit] + f"\n[... {len(text) - limit} chars of an earlier step omitted]"
+            elif text != msg["content"]:
+                text += "\n[report text of this step omitted]"
+        else:
+            text = text[:limit] + f"\n[... {len(text) - limit} chars of an earlier observation omitted]"
+        msg["content"] = text
+    return messages

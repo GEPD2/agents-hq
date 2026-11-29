@@ -10,7 +10,6 @@ Usage:
     python3 query.py --sources "your query" <- show source chunks used
 """
 
-import os
 import sys
 import argparse
 import requests
@@ -21,12 +20,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from rag_mysql import _conn  # noqa: E402
 from llm_config import rag_model, loaded_models, call_options, NUM_CTX  # noqa: E402
+import llm_config  # noqa: E402
 
 # Config
-OLLAMA_HOST     = "localhost"
-OLLAMA_PORT     = 11434
+OLLAMA_HOST     = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT     = llm_config.OLLAMA_PORT
 COLLECTION_NAME = "security_docs"
-RAG_MODEL_DEFAULT = "phi3:mini"   # used only when nothing is chosen (see tools/llm_config.py)
+RAG_MODEL_DEFAULT = llm_config.DEFAULT_RAG_MODEL   # used only when nothing is chosen
 TOP_K           = 5
 MAX_TOKENS      = 1024
 

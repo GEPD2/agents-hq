@@ -332,6 +332,7 @@ services:
       # GPU memory for the warm-up fit check (the container cannot query the GPU)
       - GPU_VRAM_GB=${GPU_VRAM_GB:-0}
       - LLM_NUM_CTX=${LLM_NUM_CTX:-12288}
+      - AGENT_MODEL=${AGENT_MODEL:-qwen2.5:14b}
       - AGENT_WEBHOOK_TOKEN=${AGENT_WEBHOOK_TOKEN:-}
       - MYSQL_HOST=localhost
       - MYSQL_PORT=3306

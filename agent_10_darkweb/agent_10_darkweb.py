@@ -46,7 +46,6 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import threading
 import urllib.request
 import urllib.parse
-import xml.etree.ElementTree as ET
 import email.utils
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
@@ -54,6 +53,7 @@ import react_guard
 import report_builder
 import replay
 from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
+import llm_config  # noqa: E402
 import webhook_guard
 from safe_write import write_report
 from event_log import log_event, tee_stdout
@@ -67,9 +67,9 @@ CURRENT_ITEMS: list = []     # scored items of the current run, listed in the re
 LAST_REPORT: Path | None = None
 
 # Config
-OLLAMA_HOST           = "localhost"
-OLLAMA_PORT           = 11434
-AGENT_MODEL_DEFAULT           = "qwen2.5:14b"   # used only when nothing is chosen (see tools/llm_config.py)
+OLLAMA_HOST           = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT           = llm_config.OLLAMA_PORT
+AGENT_MODEL_DEFAULT           = llm_config.DEFAULT_AGENT_MODEL   # used only when nothing is chosen
 REPORTS_DIR           = Path(__file__).parent.parent / "reports"
 N8N_WEBHOOK_PORT      = int(os.environ.get("N8N_WEBHOOK_PORT", "8770"))
 MAX_ITERATIONS        = 14
@@ -88,7 +88,6 @@ C_TOOL  = "\033[38;5;226m"   # bright   - tool calls
 C_OBS   = "\033[38;5;82m"    # green    - observations
 C_THINK = "\033[38;5;244m"   # grey     - LLM thinking
 C_WARN  = "\033[38;5;196m"   # red      - warnings
-C_CRIT  = "\033[38;5;201m"   # magenta  - critical findings
 C_TOR   = "\033[38;5;51m"    # cyan     - Tor status
 C_RESET = "\033[0m"
 
@@ -751,7 +750,7 @@ def tool_rag_lookup(query) -> str:
     parts = []
     for t in terms:
         res = rag_lookup(t, n_results=1)
-        parts.append(f"- {t}: " + ("no prior context" if "Not in knowledge base" in res else res.split(":\n", 1)[-1][:300]))
+        parts.append(f"- {t}: " + ("no earlier notes (not a sign that it is new)" if "Not in knowledge base" in res else res.split(":\n", 1)[-1][:300]))
     return "[RAG_LOOKUP] " + str(len(terms)) + " names checked:\n" + "\n".join(parts)
 
 
@@ -780,7 +779,7 @@ def tool_file_write(filename: str, content: str) -> str:
             "generated (UTC)": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
             "items analysed": len(CURRENT_ITEMS),
             "priority": " ".join(f"{k}={v}" for k, v in PRIORITY_COUNTS.items())}, PRIORITY_COUNTS),
-            "DARKWEB_", priority=PRIORITY_COUNTS)
+            "DARKWEB_", priority=PRIORITY_COUNTS, unescape=False)
     except ValueError as e:
         log_event(AGENT_ID, "error", "rejected", detail=f"file_write: {e}")
         return f"[FILE_WRITE] Refused: {e}"
@@ -1026,6 +1025,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
         cprint(C_PHASE, f"\nIteration {iteration}/{MAX_ITERATIONS} ")
         cprint(C_THINK, "  [LLM] Analyzing...")
 
+        react_guard.compact_history(messages)   # old steps shrink; system + items stay whole
         response = react_guard.first_step(ollama_call(messages, stream=True))
         messages.append({"role": "assistant", "content": response})
 
@@ -1069,13 +1069,17 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int,
         cprint(C_WARN, "\n[!] Max iterations reached.")
         final_output = "[Agent-10] Analysis complete. See reports/ for DARKWEB_*.md output."
 
-    # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes
-    if final_output and not final_output.startswith("[Agent-"):
-        if LAST_REPORT is not None:
+    # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes.
+    # Without a report (iteration limit, "ACTION: FINAL" twice, no FINAL text) the platform builds one from
+    # the data: Run Metadata, priorities and the CRITICAL items (lab audit 2026-11-28, B8).
+    real_final = bool(final_output) and not final_output.startswith("[Agent-")
+    if LAST_REPORT is not None:
+        if real_final:
             report_builder.fill_summary(LAST_REPORT, final_output)
-        elif CURRENT_ITEMS:
-            tool_file_write(f"DARKWEB_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_auto.md",
-                            f"# AGENTS-HQ Dark Web Intel Brief - {ts}\n\n## Executive Summary\n\n{final_output}\n")
+    elif CURRENT_ITEMS:
+        summary = final_output if real_final else report_builder.NO_MODEL_REPORT
+        tool_file_write(f"DARKWEB_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_auto.md",
+                        f"# AGENTS-HQ Dark Web Intel Brief - {ts}\n\n## Executive Summary\n\n{summary}\n")
 
     return final_output
 

@@ -163,3 +163,21 @@ def test_observation_inside_report_text_is_not_a_step():
 def test_line_start_observation_is_still_cut():
     reply = "ACTION: rag_lookup\nPARAMS: {}\n  Observation: invented\nFINAL: x"
     assert react_guard.first_step(reply) == "ACTION: rag_lookup\nPARAMS: {}\n"
+
+
+def test_compact_history_keeps_system_items_and_last_steps():
+    big = '"content": "' + "x" * 5000 + '"'
+    msgs = [{"role": "system", "content": "S" * 3000}, {"role": "user", "content": "I" * 6000},
+            {"role": "assistant", "content": f"ACTION: rag_ingest\nPARAMS: {{{big}}}"},
+            {"role": "user", "content": "OBSERVATION: " + "o" * 4000},
+            {"role": "assistant", "content": f"ACTION: file_write\nPARAMS: {{{big}}}"},
+            {"role": "user", "content": "OBSERVATION: written"}]
+    react_guard.compact_history(msgs)
+    assert len(msgs[0]["content"]) == 3000 and len(msgs[1]["content"]) == 6000      # system + items whole
+    assert "[5000 chars, already sent]" in msgs[2]["content"] and "ACTION: rag_ingest" in msgs[2]["content"]
+    assert msgs[3]["content"].endswith("observation omitted]") and len(msgs[3]["content"]) < 1400
+    assert len(msgs[4]["content"]) > 5000                                            # last two steps whole
+    once = [m["content"] for m in msgs]
+    react_guard.compact_history(msgs)
+    assert [m["content"] for m in msgs] == once                                      # idempotent
+    assert all(set(m) == {"role", "content"} for m in msgs)                          # nothing extra to Ollama

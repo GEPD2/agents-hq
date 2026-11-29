@@ -409,7 +409,6 @@ def run_pipeline(target: str, target_type: str, mode: str) -> str:
         if not A03_SCRIPT.exists():
             cprint(C_WARN, "  [!] Agent-03 script not found - skipping RAG")
             return False, ""
-        t0 = time.time()
         ok, out = run_agent(
             "Agent-03 RAG",
             [a03_py, A03_SCRIPT, query],

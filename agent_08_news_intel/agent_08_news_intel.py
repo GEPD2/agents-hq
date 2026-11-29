@@ -27,7 +27,7 @@ Usage:
   python3 agent_08_news_intel.py --n8n-server
 """
 
-import sys, json, re, os, time, hashlib
+import sys, json, re, os, hashlib
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +43,7 @@ import react_guard
 import report_builder
 import replay
 from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
+import llm_config  # noqa: E402
 import webhook_guard
 from safe_write import write_report
 from event_log import log_event, logged_run, tee_stdout
@@ -53,9 +54,9 @@ LAST_REPORT: Path | None = None
 CURRENT_ITEMS: list = []     # scored items of the current run, listed in the report by code
 
 # Config
-OLLAMA_HOST           = "localhost"
-OLLAMA_PORT           = 11434
-AGENT_MODEL_DEFAULT           = "qwen2.5:14b"   # used only when nothing is chosen (see tools/llm_config.py)
+OLLAMA_HOST           = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT           = llm_config.OLLAMA_PORT
+AGENT_MODEL_DEFAULT           = llm_config.DEFAULT_AGENT_MODEL   # used only when nothing is chosen
 REPORTS_DIR           = Path(__file__).parent.parent / "reports"
 N8N_WEBHOOK_PORT      = int(os.environ.get("N8N_WEBHOOK_PORT", "8768"))
 MAX_ITERATIONS        = 12
@@ -72,7 +73,6 @@ C_TOOL  = "\033[38;5;226m"   # bright   - tool calls
 C_OBS   = "\033[38;5;82m"    # green    - observations
 C_THINK = "\033[38;5;244m"   # grey     - LLM thinking
 C_WARN  = "\033[38;5;196m"   # red      - warnings
-C_CRIT  = "\033[38;5;201m"   # magenta  - critical findings
 C_RESET = "\033[0m"
 
 def cprint(color, text, end="\n"):
@@ -611,7 +611,7 @@ def tool_file_write(filename: str, content: str) -> str:
             "generated (UTC)": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
             "items analysed": len(CURRENT_ITEMS),
             "priority": " ".join(f"{k}={v}" for k, v in PRIORITY_COUNTS.items())}, PRIORITY_COUNTS),
-            "INTEL_", priority=PRIORITY_COUNTS)
+            "INTEL_", priority=PRIORITY_COUNTS, unescape=False)
     except ValueError as e:
         log_event(AGENT_ID, "error", "rejected", detail=f"file_write: {e}")
         return f"[FILE_WRITE] Refused: {e}"
@@ -818,6 +818,7 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
         cprint(C_PHASE, f"\nIteration {iteration}/{MAX_ITERATIONS} ")
         cprint(C_THINK, "  [LLM] Analyzing...")
 
+        react_guard.compact_history(messages)   # old steps shrink; system + items stay whole
         response = react_guard.first_step(ollama_call(messages, stream=True))
         messages.append({"role": "assistant", "content": response})
 
@@ -857,13 +858,17 @@ def analyze_with_llm(scored_items: list[dict], lookback_hours: int) -> str:
         cprint(C_WARN, f"\n[!] Max iterations reached.")
         final_output = "[Agent-08] Analysis complete. See report in reports/ directory."
 
-    # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes
-    if final_output and not final_output.startswith("[Agent-"):
-        if LAST_REPORT is not None:
+    # the model sometimes puts its analysis in FINAL and sends file_write only headings, or never writes.
+    # Without a report (iteration limit, "ACTION: FINAL" twice, no FINAL text) the platform builds one from
+    # the data: Run Metadata, priorities and the CRITICAL items (lab audit 2026-11-28, B8).
+    real_final = bool(final_output) and not final_output.startswith("[Agent-")
+    if LAST_REPORT is not None:
+        if real_final:
             report_builder.fill_summary(LAST_REPORT, final_output)
-        elif CURRENT_ITEMS:
-            tool_file_write(f"INTEL_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_auto.md",
-                            f"# AGENTS-HQ Intelligence Brief - {ts}\n\n## Executive Summary\n\n{final_output}\n")
+    elif CURRENT_ITEMS:
+        summary = final_output if real_final else report_builder.NO_MODEL_REPORT
+        tool_file_write(f"INTEL_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_auto.md",
+                        f"# AGENTS-HQ Intelligence Brief - {ts}\n\n## Executive Summary\n\n{summary}\n")
 
     return final_output
 

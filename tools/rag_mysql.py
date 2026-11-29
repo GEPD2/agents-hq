@@ -47,7 +47,7 @@ def _day(ts) -> str:
 
 
 def rag_lookup(query: str, n_results: int = 3) -> str:
-    """Keyword fulltext search across all documents. Returns formatted context or 'new intelligence'."""
+    """Keyword fulltext search across all documents. Returns formatted context, or a miss notice that does not call the subject new."""
     if not _HAS_PYMYSQL:
         return "[RAG_LOOKUP] Error: pymysql not installed"
     try:
@@ -62,7 +62,10 @@ def rag_lookup(query: str, n_results: int = 3) -> str:
                 """, (query, query, n_results))
                 rows = cur.fetchall()
         if not rows:
-            return "[RAG_LOOKUP] Not in knowledge base - new intelligence."
+            # a miss says only that no notes were stored yet; "new intelligence" here made the model call
+            # known groups and companies "new threats" (lab validation 2026-11-28)
+            return ("[RAG_LOOKUP] Not in knowledge base: no earlier notes stored. This does not mean the "
+                    "subject is new; judge it from today's items only.")
         # The stored date marks these as earlier knowledge, so the model does not report an old victim or
         # incident as today's (lab audit 2026-11-28).
         snippets = [f"[{r['source']}, stored {_day(r.get('doc_timestamp'))}: earlier knowledge, not today's items]\n"

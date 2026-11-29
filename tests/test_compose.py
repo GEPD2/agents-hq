@@ -48,3 +48,36 @@ def test_website_waits_for_healthy_mysql():
 def test_website_healthcheck_does_not_need_wget():
     test = " ".join(SERVICES["website"]["healthcheck"]["test"])
     assert "wget" not in test and "curl" not in test, "python:3.12-slim has neither wget nor curl"
+
+
+def test_no_workflow_loads_a_model():
+    """Nothing loads a model on its own: only the panel's Warm up does (n8n test workflow used /api/generate)."""
+    import json
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    for f in [root / "n8n_stack_test_workflow.json", *sorted((root / "n8n_workflows").glob("*.json"))]:
+        text = json.dumps(json.loads(f.read_text(encoding="utf-8")))
+        assert "/api/generate" not in text and "/api/chat" not in text, f.name
+
+
+def test_webhook_ports_agree_everywhere():
+    """Each agent's port is written in three places (agent default, compose healthcheck, panel); they must agree."""
+    import re
+    import sys
+    from pathlib import Path
+    import yaml
+    root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(root / "website"))
+    from services.agent_monitor import AGENTS
+    services = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]
+    by_container = {s.get("container_name"): s for s in services.values()}
+    checked = 0
+    for aid, a in AGENTS.items():
+        if not a.get("port"):
+            continue
+        src = (root / a["script"]).read_text(encoding="utf-8")
+        default = int(re.search(r'N8N_WEBHOOK_PORT", "(\d+)"', src).group(1))
+        health = " ".join(by_container[a["container"]]["healthcheck"]["test"])
+        assert default == a["port"] and f":{a['port']}/health" in health, aid
+        checked += 1
+    assert checked == 8

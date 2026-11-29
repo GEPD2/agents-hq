@@ -51,3 +51,10 @@ def test_mixed_real_and_literal_newlines(tmp_path):
     body = "# Brief\n## Summary\\nLine one.\\n\\n## Findings\\n- a\\n- b"
     text = write_report(tmp_path, "INTEL_m.md", body, "INTEL_").read_text()
     assert "\\n" not in text and "## Findings\n- a\n- b" in text
+
+
+def test_composed_report_is_not_unescaped_twice(tmp_path):
+    from safe_write import write_report
+    body = "# R\n\n## Items\n\n- paste: `printf(\"a\\nb\\nc\\nd\")`\n"
+    p = write_report(tmp_path, "x.md", body, "R_", unescape=False)
+    assert 'printf("a\\nb\\nc\\nd")' in p.read_text()

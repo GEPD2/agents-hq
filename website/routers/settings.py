@@ -282,7 +282,8 @@ async def get_models():
     return {"models": models, "loaded": loaded, "memory": ollama_svc.memory(),
             "agent_model": chosen.get("agent"), "rag_model": chosen.get("rag"),
             "phase": {k: ollama_svc.phase(k) for k in ("agent", "rag")},
-            "default_agent_model": "qwen2.5:14b", "default_rag_model": "phi3:mini", "error": error}
+            "default_agent_model": ollama_svc.OLLAMA_MODEL, "default_rag_model": ollama_svc.DEFAULT_RAG_MODEL,
+            "error": error}
 
 
 @router.post("/settings/models/warm")

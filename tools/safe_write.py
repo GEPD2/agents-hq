@@ -49,8 +49,11 @@ def priority_comment(counts: dict) -> str:
 
 
 def write_report(reports_dir: Path, filename: str, content: str, prefix: str,
-                 priority: dict | None = None) -> Path:
-    content = unescape_if_needed(content)
+                 priority: dict | None = None, unescape: bool = True) -> Path:
+    """unescape=False for content that report_builder.compose already repaired: a second pass over the whole
+    report would also rewrite literal "\\n" inside quoted items (lab audit 2026-11-28)."""
+    if unescape:
+        content = unescape_if_needed(content)
     if priority is not None:
         content = content.rstrip("\n") + "\n\n" + priority_comment(priority) + "\n"
     path = safe_report_path(reports_dir, filename, prefix)

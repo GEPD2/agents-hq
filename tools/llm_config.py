@@ -23,7 +23,13 @@ import urllib.request
 from pathlib import Path
 
 CONFIG_FILE = Path(__file__).resolve().parent.parent / "runtime" / "config" / "llm.json"
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+# One place for the Ollama address and the fallback models (lab audit 2026-11-28: the address was written in
+# 3 forms and the default model in 12 places). 127.0.0.1, not "localhost", which can resolve to ::1.
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "127.0.0.1")
+OLLAMA_PORT = int(os.environ.get("OLLAMA_PORT", "11434"))
+OLLAMA_URL = os.environ.get("OLLAMA_URL", f"http://{OLLAMA_HOST}:{OLLAMA_PORT}")
+DEFAULT_AGENT_MODEL = "qwen2.5:14b"   # used only when nothing is chosen in the panel and AGENT_MODEL is unset
+DEFAULT_RAG_MODEL = "phi3:mini"
 _NAME_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,128}$")
 KEYS = {"agent": ("agent_model", "AGENT_MODEL"), "rag": ("rag_model", "RAG_MODEL")}
 
@@ -44,7 +50,7 @@ def model(kind: str, default: str) -> str:
     return (os.environ.get(env) or "").strip() or default
 
 
-def agent_model(default: str = "qwen2.5:14b") -> str:
+def agent_model(default: str = DEFAULT_AGENT_MODEL) -> str:
     return model("agent", default)
 
 
@@ -95,7 +101,7 @@ def loaded_models(timeout: int = 5) -> list[str]:
 
 def require_loaded(kind: str = "agent", default: str | None = None) -> str:
     """The chosen model, if it is loaded. Otherwise raise: agents never load a model themselves."""
-    name = model(kind, default or ("qwen2.5:14b" if kind == "agent" else "phi3:mini"))
+    name = model(kind, default or (DEFAULT_AGENT_MODEL if kind == "agent" else DEFAULT_RAG_MODEL))
     try:
         loaded = loaded_models()
     except Exception as e:
@@ -140,7 +146,10 @@ def call_options(name: str) -> dict:
 NUM_CTX = int(os.environ.get("LLM_NUM_CTX", "12288"))
 # temperature 0.1 as agents 01/02/03/05/06 already use: 07-10 ran at the model default (~0.6-0.7), which
 # made figures drift from the items (lab audit 2026-11-28).
-GEN_OPTIONS = {"num_predict": 1536, "repeat_penalty": 1.1, "num_ctx": NUM_CTX, "temperature": 0.1}
+# num_predict: a full report sent as one JSON string in file_write needs ~3,000 tokens; at 1536 the reply was
+# cut and the report came out empty or headings-only (lab audit 2026-11-28, A5). Override with LLM_NUM_PREDICT.
+NUM_PREDICT = int(os.environ.get("LLM_NUM_PREDICT", "3072"))
+GEN_OPTIONS = {"num_predict": NUM_PREDICT, "repeat_penalty": 1.1, "num_ctx": NUM_CTX, "temperature": 0.1}
 CALL_DEADLINE = int(os.environ.get("LLM_CALL_DEADLINE", "300"))
 
 

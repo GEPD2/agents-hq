@@ -199,6 +199,9 @@ _COMMON = {w.lower() for w in (
     "AGENTS-HQ", "OSINT", "IOC", "IOCs", "CVE", "Dark", "Web", "Intel", "Brief", "Notes", "Actor", "Actors")}
 
 
+NO_MODEL_REPORT = ("_The model wrote no report this run; the sections below are built by the platform "
+                   "from the collected data._")
+
 _STARTERS = {"same", "this", "these", "that", "those", "the", "a", "an", "multiple", "several", "new", "recent",
              "another", "both", "all", "most", "many", "some", "no", "one", "two", "three", "critical", "high",
              "medium", "low", "key", "major", "significant", "potential", "possible", "ongoing", "active",
@@ -227,8 +230,13 @@ def _bullet_tokens(text: str) -> set[str]:
 
 
 def ground_findings(analysis: str, items: list[dict]) -> tuple[str, int]:
-    """Mark Key Findings bullets the collected items do not support: any CVE id that is not in the items
-    (also yearless or mangled ones such as CVE-22319), or no named token found as a whole word in them.
+    """Mark Key Findings bullets the collected items do not support:
+      - any CVE id that is not in the items (also yearless or mangled ones such as CVE-22319, CVE-XXXX-XXXX);
+      - names that appear in no item, when the bullet names no item either (lab result-014: yesterday's
+        victim "SternKlinik" next to the right group); the note lists those names;
+      - a bullet that names nothing from the items at all (vague findings).
+    One known word no longer grounds a bullet by itself (lab audit 2026-11-28, B5): a bullet is supported when
+    it names an item (item_mentioned) or, short of that, every name it uses is found in the items.
     Returns the text and the number of bullets marked."""
     corpus = " ".join(f"{i.get('title', '')} {i.get('summary', '')} {i.get('group', '')} {i.get('entity', '')} "
                       f"{i.get('victim', '')} {i.get('ticker', '')}" for i in items).lower()
@@ -242,11 +250,17 @@ def ground_findings(analysis: str, items: list[dict]) -> tuple[str, int]:
             text = re.sub(r"[*`_]", "", _BULLET_PREFIX.sub("", line))
             bad_cves = [c for c in _CVE_LIKE.findall(text) if c.lower() not in corpus_cves]
             toks = _bullet_tokens(text)
+            names_item = any(item_mentioned(text, it) for it in items)
+            unknown = sorted(t for t in toks if t not in corpus_words and not _CVE_LIKE.fullmatch(t))
+            known = [t for t in toks if t in corpus_words]
             if bad_cves:
                 line = line.rstrip() + f" _(unverified: {', '.join(bad_cves)} not in the collected items)_"
                 marked += 1
-            elif toks and not any(t in corpus_words for t in toks):
-                line = line.rstrip() + " _(unverified: no collected item mentions this)_"
+            elif not names_item and unknown:
+                line = line.rstrip() + f" _(unverified: {', '.join(unknown[:4])} not in the collected items)_"
+                marked += 1
+            elif not names_item and not known:
+                line = line.rstrip() + " _(names no collected item)_"
                 marked += 1
         out.append(line)
     return "\n".join(out), marked
@@ -286,17 +300,37 @@ def temper_moves(analysis: str, items: list[dict]) -> str:
     out = []
     lines = (analysis or "").splitlines()
     targets = set(_section_bullets(lines, "key findings"))
+    all_tickers = {m.group(1) for it in items for m in [_OHLCV_TICKER.search(str(it.get("title", "")))] if m}
     for i, line in enumerate(lines):
         if i in targets:
-            tickers = [t for t in small if re.search(rf"\b{re.escape(t)}\b", line)]
-            if tickers:
-                new = line
-                for rx, word in _HYPE:
-                    new = rx.sub(word, new)
-                if new != line:
-                    line = new.rstrip() + f" _(item labels {', '.join(sorted(tickers))} a small move)_"
+            # only the clause about that ticker is touched, never words about another ticker in the same bullet
+            parts, touched, prev = _CLAUSE.split(line), set(), set()
+            for k, part in enumerate(parts):
+                here = {t for t in all_tickers if _names_ticker(part, t)}
+                if not here and part.strip():
+                    here = prev                     # "...; shares surged" continues the clause before it
+                elif here:
+                    prev = here
+                if len(here) == 1 and here <= small:
+                    new = part
+                    for rx, word in _HYPE:
+                        new = rx.sub(word, new)
+                    if new != part:
+                        parts[k], touched = new, touched | here
+            if touched:
+                line = "".join(parts).rstrip() + f" _(item labels {', '.join(sorted(touched))} a small move)_"
         out.append(line)
     return "\n".join(out)
+
+
+_CLAUSE = re.compile(r"((?<=[;.])\s+|,\s+(?=[A-Z]{1,5}\b)|\s+(?:while|whereas|but)\s+)")
+
+
+def _names_ticker(text: str, t: str) -> bool:
+    """A ticker as a word; one-letter tickers (S, T) only in an unambiguous form: "T:", "(T)", "$T"."""
+    if len(t) <= 1:
+        return re.search(rf"(?:\$|\(){re.escape(t)}\b\)?|\b{re.escape(t)}:", text) is not None
+    return re.search(rf"(?<![A-Za-z0-9.]){re.escape(t)}\b", text) is not None
 
 
 # Shared name matcher (lab audit 2026-11-28 / result-016): the same entity is spelled "Standard Nuclear, Inc. (STDN)"

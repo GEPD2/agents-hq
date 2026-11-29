@@ -288,3 +288,40 @@ def test_placeholder_rule_keeps_content():
     out = rb.strip_empty_sections(md)
     assert "Acme Corp was hit by QILIN" in out and "## Key Findings" in out
     assert "## Patents" not in out and "## Geo" not in out
+
+
+GROUND = [{"title": "[RANSOMWARE] INCRANSOM → Brit Ltd (GB)", "score": 90, "victim": "Brit Ltd", "group": "INCRANSOM",
+           "summary": "Insurance company listed on the INCRANSOM leak site"}]
+
+
+def test_stale_victim_next_to_a_real_group_is_flagged():
+    out, n = rb.ground_findings("# B\n## Key Findings\n- SternKlinik listed by INCRANSOM.\n", GROUND)
+    assert n == 1 and "SternKlinik".lower() in out.lower() and "not in the collected items" in out
+
+
+def test_group_level_finding_is_supported():
+    out, n = rb.ground_findings("# B\n## Key Findings\n- INCRANSOM listed an insurance company.\n", GROUND)
+    assert n == 0
+
+
+def test_vague_finding_is_marked():
+    out, n = rb.ground_findings("# B\n## Key Findings\n- Threat activity remains elevated.\n", GROUND)
+    assert n == 1 and "names no collected item" in out
+
+
+def test_temper_touches_only_the_small_ticker_clause():
+    items = [{"title": "[OHLCV] NVDA (NVIDIA): -3.15%", "summary": "(-3.15%, small move)"},
+             {"title": "[OHLCV] META (Meta): +9.10%", "summary": "(+9.10%, large move)"}]
+    out = rb.temper_moves("# B\n## Key Findings\n- META surged 9.10% while NVDA saw a sharp drop.\n", items)
+    assert "META surged 9.10%" in out and "NVDA saw a small drop" in out
+
+
+def test_one_letter_ticker_needs_a_clear_form():
+    items = [{"title": "[OHLCV] T (AT&T): -1.0%", "summary": "(-1.0%, small move)"}]
+    md = "# B\n## Key Findings\n- Sharp rise in U.S. T-bill demand.\n- T: sharp decline of 1.0%.\n"
+    out = rb.temper_moves(md, items).splitlines()
+    assert out[2] == "- Sharp rise in U.S. T-bill demand." and "small decline" in out[3]
+
+
+def test_platform_builds_a_report_when_the_model_wrote_none():
+    assert "platform" in rb.NO_MODEL_REPORT and "no report" in rb.NO_MODEL_REPORT

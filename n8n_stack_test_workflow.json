@@ -14,31 +14,14 @@
     },
     {
       "parameters": {
-        "method": "POST",
-        "url": "http://127.0.0.1:11434/api/generate",
-        "sendBody": true,
-        "bodyParameters": {
-          "parameters": [
-            {
-              "name": "model",
-              "value": "phi3:mini"
-            },
-            {
-              "name": "prompt",
-              "value": "Reply with exactly: AGENTS-HQ STACK ONLINE"
-            },
-            {
-              "name": "stream",
-              "value": false
-            }
-          ]
-        },
+        "method": "GET",
+        "url": "http://127.0.0.1:11434/api/tags",
         "options": {
-          "timeout": 60000
+          "timeout": 10000
         }
       },
-      "id": "ollama-test-1",
-      "name": "Test Ollama (phi3:mini)",
+      "id": "ollama-tags-1",
+      "name": "Ollama installed models",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.1,
       "position": [
@@ -48,15 +31,32 @@
     },
     {
       "parameters": {
-        "jsCode": "const ollamaResp = $('Test Ollama (phi3:mini)').first().json;\n\nreturn [{\n  json: {\n    timestamp: new Date().toISOString(),\n    ollama_status: ollamaResp.response ? 'ONLINE' : 'ERROR',\n    ollama_response: ollamaResp.response?.trim(),\n    stack: 'AGENTS-HQ'\n  }\n}];"
+        "method": "GET",
+        "url": "http://127.0.0.1:11434/api/ps",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "ollama-ps-1",
+      "name": "Ollama loaded models",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        700,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Read-only stack check: it never asks Ollama to generate, so no model is loaded (models are warmed up only\n// from Settings > LLM model in the panel).\nconst tags = $('Ollama installed models').first().json;\nconst ps = $('Ollama loaded models').first().json;\nconst loaded = (ps.models || []).map(m => ({ name: m.name, context_length: m.context_length, size_vram: m.size_vram }));\nreturn [{\n  json: {\n    timestamp: new Date().toISOString(),\n    ollama_status: Array.isArray(tags.models) ? 'ONLINE' : 'ERROR',\n    installed_models: (tags.models || []).length,\n    loaded_models: loaded,\n    llm_ready: loaded.length > 0,\n    stack: 'AGENTS-HQ'\n  }\n}];"
       },
       "id": "summarize-1",
       "name": "Build Status Report",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        700,
-        380
+        940,
+        300
       ]
     }
   ],
@@ -65,14 +65,25 @@
       "main": [
         [
           {
-            "node": "Test Ollama (phi3:mini)",
+            "node": "Ollama installed models",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Test Ollama (phi3:mini)": {
+    "Ollama installed models": {
+      "main": [
+        [
+          {
+            "node": "Ollama loaded models",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama loaded models": {
       "main": [
         [
           {

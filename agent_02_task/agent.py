@@ -3,17 +3,15 @@
 AGENTS-HQ - Agent-02 Task Agent v4
 ReAct loop with live thinking display + robust parser
 
-Model:  qwen2.5:14b
+Model:  the one chosen in Settings > LLM model (tools/llm_config.py); nothing is loaded from here
 Tools:  shell | web_search (NVD) | exploitdb | rag_lookup | file_write | python_exec
 
-Fixes in v4:
-  - think:True passed to ollama = thinking tokens budgeted separately from content
-  - num_predict 512 for content only - thinking never starves content tokens
-  - FINAL_ANSWER caught in ALL formats (keyword, ACTION: FINAL_ANSWER, INPUT:)
+Notes:
+  - think False: the stop sequences end each step, no separate thinking budget
+  - num_predict 1024 per step, context window llm_config.NUM_CTX (same for every agent)
+  - FINAL_ANSWER caught in all formats (keyword, ACTION: FINAL_ANSWER, INPUT:)
   - FORMAT_REMINDER appended to every user message
-  - Empty response handler: concise nudge, not long explanation
   - MAX_ITERATIONS 20
-  - Workflow simplified: one exploitdb + one web_search total
 
 Usage:
     python3 agent.py --target 192.168.1.1 --sudo-pass-file .credentials
@@ -36,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from llm_config import agent_model, require_loaded, call_options, CallGuard, NUM_CTX
+import llm_config  # noqa: E402
 import react_guard
 from safe_write import write_report
 from event_log import log_event, logged_run, tee_stdout
@@ -43,9 +42,9 @@ from event_log import log_event, logged_run, tee_stdout
 AGENT_ID = "02"
 
 # Config
-OLLAMA_HOST    = "localhost"
-OLLAMA_PORT    = 11434
-AGENT_MODEL_DEFAULT    = "qwen2.5:14b"   # used only when nothing is chosen (see tools/llm_config.py)
+OLLAMA_HOST    = llm_config.OLLAMA_HOST    # one place: tools/llm_config.py
+OLLAMA_PORT    = llm_config.OLLAMA_PORT
+AGENT_MODEL_DEFAULT    = llm_config.DEFAULT_AGENT_MODEL   # used only when nothing is chosen
 MAX_ITERATIONS = 20
 REPORTS_DIR    = Path(__file__).parent.parent / "reports"
 TIMEOUT_SHELL  = 120
