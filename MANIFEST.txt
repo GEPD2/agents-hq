@@ -65,7 +65,9 @@ Values below come from the lab run of 2026-11-26 (lab/result-001.md), each re-re
   FreeTSA (https://freetsa.org/tsr): Agent-10, one RFC 3161 request per run. Sends only the
     SHA-256 of manifest.json. Reason: independent proof of when a capture existed.
   Agent collectors (OSINT, CTI feeds, ransomware.live, HIBP, Tor): see README / PRIVACY.md.
-  The control panel itself makes no external requests (CSP 'self').
+  The control panel's pages load nothing external (CSP 'self'). Its server asks Yahoo Finance
+    for ticker prices when the Market correlation view opens, and POSTs to an alert webhook only
+    if one is set in Settings. Every external host in the code: PRIVACY.md, appendix.
 
 
 7. Browser / OS APIs used by the panel

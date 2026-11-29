@@ -54,6 +54,7 @@ import report_builder
 import replay
 import normalize
 import facts
+import redact
 from llm_config import agent_model, require_loaded, call_options, CallGuard, GEN_OPTIONS
 import llm_config  # noqa: E402
 import webhook_guard
@@ -166,9 +167,7 @@ WATCHLIST_NAMES = {
 }
 
 # IOC patterns (dark web focused)
-_CRED_RE   = re.compile(
-    r'\b[a-zA-Z0-9._%+-]{3,}@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\s*[:;|]\s*\S{6,}'
-)
+_CRED_RE   = redact.CRED_RE      # email:password; the password is masked everywhere except the evidence copy
 _BTC_RE    = re.compile(r'\b(bc1[ac-hj-np-z02-9]{25,39}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b')
 _ETH_RE    = re.compile(r'\b0x[a-fA-F0-9]{40}\b')
 _ONION_RE  = re.compile(r'\b[a-z2-7]{16,56}\.onion\b')
@@ -707,7 +706,7 @@ def score_and_filter(items: list[dict],
 # TOOLS (LLM callable)
 def tool_extract_iocs(text: str) -> str:
     cprint(C_TOOL, f"  [EXTRACT_IOCS] {len(text)} chars")
-    creds   = list(set(_CRED_RE.findall(text)))[:10]
+    creds   = sorted({redact.mask_credentials(m.group(0)) for m in _CRED_RE.finditer(text)})[:10]
     btc     = list(set(_BTC_RE.findall(text)))[:10]
     eth     = list(set(_ETH_RE.findall(text)))[:10]
     onions  = list(set(_ONION_RE.findall(text)))[:10]

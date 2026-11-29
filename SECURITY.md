@@ -41,6 +41,10 @@ Raw captures are hashed and timestamped before analysis; see the README (Agent-1
 request sends only the SHA-256 of `manifest.json` to FreeTSA (https://freetsa.org/tsr). The
 FreeTSA certificates used to verify replies are pinned by SHA-256 in `MANIFEST.txt`.
 
+`capture.jsonl` is the only copy that keeps leaked `email:password` pairs unmasked (every other copy
+masks the password, `tools/redact.py`), so `reports/evidence/` is sensitive: keep it on encrypted
+storage and out of backups that are not encrypted.
+
 ## n8n encryption key
 
 - Each install mints its own n8n encryption key into a gitignored root `.env`

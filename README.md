@@ -90,9 +90,11 @@ Ollama/MySQL/n8n dots were removed - if the panel loads through nginx, those are
 IP-to-country resolution from a dataset `setup_stack.py` fetches into `website/data/`.
 No API key and no external tiles.
 
-**Fully offline / no external hosts.** All front-end libraries (Chart.js, Cytoscape,
+**No external hosts in the browser.** All front-end libraries (Chart.js, Cytoscape,
 marked, Prism) are vendored under `website/static/vendor/`, the font is self-hosted, and
-the map is offline, so the panel makes zero external requests and the CSP is `'self'` only.
+the map is offline, so pages load nothing external and the CSP is `'self'` only. The panel's
+server makes two outbound requests: Yahoo Finance prices for the tickers in the Market
+correlation view, and the alert webhook if you set one. See `PRIVACY.md`.
 
 **Database migrations.** Schema changes live in `mysql/migrations/*.sql`, tracked in a
 `schema_migrations` table. They run automatically at website startup (after `init.sql`, the
@@ -304,6 +306,11 @@ read-only), timestamped with RFC 3161 by FreeTSA (`manifest.tsq` / `manifest.tsr
 leaves the machine), and logged in the hash-chained `reports/evidence/custody.jsonl`. The report
 gets code-generated `MITRE ATT&CK Mapping` and `Evidence Integrity` sections, and its final hash
 goes into the custody log.
+
+**Leaked passwords are masked.** The password of every `email:password` pair is replaced by `****`
+(`tools/redact.py`) in fixtures, the items the model and the report see, the IOC extractor's output,
+reports, logs and database writes. Only `capture.jsonl` keeps the text exactly as collected, because
+the evidence hashes depend on it; treat `reports/evidence/` as sensitive.
 
 ```bash
 python3 agent_10_darkweb/agent_10_darkweb.py --verify DW_20261126T120000Z_ab12cd

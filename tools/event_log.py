@@ -41,7 +41,8 @@ def utc_now() -> str:
 def _clip(value) -> str | None:
     if value is None:
         return None
-    s = _CTRL.sub(" ", str(value))
+    from redact import mask_credentials
+    s = mask_credentials(_CTRL.sub(" ", str(value)))
     return s if len(s) <= MAX_FIELD else s[:MAX_FIELD] + "..."
 
 
@@ -152,8 +153,9 @@ class _Tee:
             if "\n" in self._buf:
                 lines, self._buf = self._buf.rsplit("\n", 1)
                 _rotate(self._path, ROTATE_BYTES)
+                from redact import mask_credentials
                 with open(self._path, "a", encoding="utf-8") as f:
-                    f.write(lines + "\n")
+                    f.write(mask_credentials(lines) + "\n")
         except Exception:
             pass
         return n

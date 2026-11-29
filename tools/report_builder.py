@@ -189,7 +189,8 @@ def compose(model_md: str, items: list[dict], meta: dict, counts: dict | None = 
     analysis = check_recommendations(analysis, items)
     analysis = add_counts_to_summary(analysis, counts)
     analysis = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", analysis)     # one blank line between blocks
-    return analysis.rstrip("\n") + "\n\n" + metadata_section(meta) + "\n" + items_section(items, counts)
+    from redact import mask_credentials
+    return mask_credentials(analysis.rstrip("\n") + "\n\n" + metadata_section(meta) + "\n" + items_section(items, counts))
 
 
 def fill_summary(path, final_text: str) -> bool:

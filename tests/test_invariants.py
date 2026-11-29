@@ -163,7 +163,7 @@ def test_model_lookups_never_repeat_the_platform_or_leave_the_run(run, monkeypat
     out = facts.guarded_lookup(block + ["zz-not-in-any-item-zz"], run["items"], lookup)
     assert calls == [] and ("already checked" in out or not block) and "not part of this run" in out
     names = [n for i in run["items"] for n in (facts._usable(i.get("victim")), facts._usable(i.get("entity")))
-             if n and n.lower() not in facts.CHECKED]
+             if n and facts.term_key(n) not in facts.CHECKED]
     if names:
         facts.guarded_lookup(names[:1], run["items"], lookup)
         facts.guarded_lookup(names[:1], run["items"], lookup)
@@ -210,3 +210,35 @@ def test_no_item_sector_is_read_as_a_third_party(run):
         line = f"- Recommend Agent-05 to map the threat group's links to other {cat.title()} entities."
         target = rb._third_party_target(line, run["items"])
         assert target is None or target.strip(" .,").lower() != cat, (cat, target)
+
+
+def _variants(name: str) -> list[str]:
+    """Spellings a model uses for a name it read in the items (lab result-020: "J M SMUCKER Co.")."""
+    return [name + ".", name.upper(), name.lower(), f"  {name}  ", name + " Inc.", name.replace(" ", "  ")]
+
+
+@pytest.mark.parametrize("run", RUNS, ids=IDS)
+def test_lookup_spelling_variants_are_the_same_term_and_part_of_the_run(run, monkeypatch):
+    import rag_mysql
+    monkeypatch.setattr(rag_mysql, "lookup_many", lambda terms, n_results=1: "[RAG_LOOKUP] block")
+    facts.knowledge_block(run["items"])
+    for term in facts.lookup_terms(run["items"]):
+        for v in _variants(term):
+            assert facts.term_key(v) in facts.CHECKED, (term, v)
+            assert facts.in_run(v, run["items"]), (term, v)
+    calls = []
+    out = facts.guarded_lookup([_variants(t)[0] for t in facts.lookup_terms(run["items"])], run["items"],
+                               lambda ts: calls.append(ts) or "")
+    assert calls == [] and "not part of this run" not in out
+
+
+@pytest.mark.parametrize("run", RUNS, ids=IDS)
+def test_lookups_that_bring_nothing_new_end_in_write_now_then_closed(run, monkeypatch):
+    import rag_mysql
+    monkeypatch.setattr(rag_mysql, "lookup_many", lambda terms, n_results=1: "[RAG_LOOKUP] block")
+    facts.knowledge_block(run["items"])
+    term = (facts.lookup_terms(run["items"]) or ["zz-none-zz"])[:1]
+    answers = [facts.guarded_lookup(term, run["items"], lambda ts: "") for _ in range(facts.CLOSE_AFTER + 2)]
+    assert facts.WRITE_NOW not in answers[facts.WRITE_AFTER - 2]
+    assert all(facts.WRITE_NOW in a for a in answers[facts.WRITE_AFTER - 1:])
+    assert all(a == facts.CLOSED for a in answers[facts.CLOSE_AFTER:])

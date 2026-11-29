@@ -78,6 +78,8 @@ def rag_lookup(query: str, n_results: int = 3) -> str:
 def rag_ingest(text: str, source: str, doc_id: str | None = None,
                collection: str = "security_docs") -> str:
     """Store text in MySQL documents table, chunked for fulltext search."""
+    from redact import mask_credentials
+    text = mask_credentials(text)
     if not _HAS_PYMYSQL:
         return "[RAG_INGEST] Error: pymysql not installed"
     try:
@@ -107,6 +109,8 @@ def rag_ingest(text: str, source: str, doc_id: str | None = None,
 
 def rag_ingest_threat_actor(name: str, data: str) -> str:
     """Upsert a threat actor profile into the threat_actors table."""
+    from redact import mask_credentials
+    data = mask_credentials(data)
     if not _HAS_PYMYSQL:
         return "[UPDATE_TA] Error: pymysql not installed"
     try:

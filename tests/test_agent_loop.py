@@ -81,3 +81,34 @@ def test_replay_records_no_facts(monkeypatch, tmp_path):
     monkeypatch.setattr(agent10, "LAST_REPORT", None)
     agent10.CURRENT_ITEMS[:] = ITEMS
     agent10._finalize_report(None, {}, [])
+
+
+def test_a_model_that_repeats_lookups_is_sent_to_file_write(monkeypatch, tmp_path):
+    """Recorded shape of result-020 (rag_lookup 9 times, 12 iterations): with the real guarded tool the
+    model is told to write after WRITE_AFTER repeats, and a model that obeys reaches file_write in time."""
+    import facts
+    import rag_mysql
+    monkeypatch.setattr(rag_mysql, "lookup_many", lambda terms, n_results=1: "[RAG_LOOKUP] block")
+    monkeypatch.setattr(rag_mysql, "rag_lookup", lambda t, n_results=1: "[RAG_LOOKUP] Not in knowledge base")
+    content = "# Brief\\n\\n## Key Findings\\n\\n- Acme Hospital listed by QILIN.\\n"
+    write = 'ACTION: file_write\nPARAMS: ' + json.dumps({"filename": "DARKWEB_t.md", "content": content})
+    sent, steps = [], []
+
+    def model(messages, stream=True):
+        sent.append(1)
+        last = messages[-1]["content"]
+        if facts.WRITE_NOW in last and not steps:
+            steps.append("write")
+            return write
+        if steps:
+            return "FINAL: done"
+        return 'ACTION: rag_lookup\nPARAMS: {"names": ["QILIN."]}'
+
+    monkeypatch.setattr(agent10, "REPORTS_DIR", tmp_path)
+    monkeypatch.setattr(agent10, "LAST_REPORT", None)
+    monkeypatch.setattr(agent10, "ollama_call", model)
+    monkeypatch.setattr(agent10, "agent_model", lambda *a: "fake:1")
+    agent10.CURRENT_ITEMS[:] = ITEMS
+    agent10.analyze_with_llm(ITEMS, 24, False)
+    assert steps == ["write"] and len(sent) <= facts.WRITE_AFTER + 3
+    assert [p.name for p in tmp_path.glob("DARKWEB_*.md")] and not list(tmp_path.glob("*_auto.md"))

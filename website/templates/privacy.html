@@ -5,17 +5,17 @@
 {% block content %}
 <div class="page-header">
   <div class="page-title">Privacy &amp; Data</div>
-  <div class="page-sub">What this software stores, where, and what leaves the machine</div>
+  <div class="page-sub">What this software stores, where, for how long, and what leaves the machine</div>
 </div>
 
 <div class="card mb-4" style="max-width:900px">
   <div class="card-header"><span class="card-title">Summary</span></div>
   <ul style="padding-left:18px;line-height:1.8;color:var(--text-2);font-size:12px">
-    <li>The Control Panel runs on <b style="color:var(--text)">localhost only</b> (127.0.0.1:8080). It is not exposed to your network or the internet.</li>
-    <li>It sets <b style="color:var(--text)">no cookies</b> and uses <b style="color:var(--text)">no analytics or telemetry</b>.</li>
-    <li>Nothing you view or enter is sent to us or to any third party.</li>
-    <li>The only browser storage is <code>localStorage</code>, for interface preferences, and it never leaves your browser.</li>
-    <li>All intelligence data is stored locally, on your filesystem and in your local MySQL database.</li>
+    <li>Everything listens on <b style="color:var(--text)">loopback only</b> (127.0.0.1): this panel, n8n, MySQL, Ollama and the agent webhooks.</li>
+    <li><b style="color:var(--text)">No telemetry, no analytics, no tracking cookies</b>; nothing is sent to the authors of AGENTS-HQ. n8n diagnostics are switched off.</li>
+    <li>The <b style="color:var(--text)">language model runs locally</b> (Ollama). No prompt, item or report goes to a cloud AI service.</li>
+    <li>All collected data is stored locally, in <code>reports/</code>, <code>runtime/</code> and your local MySQL.</li>
+    <li>The agents contact their sources on purpose; the full list of what each one sends is in <code>PRIVACY.md</code>.</li>
   </ul>
 </div>
 
@@ -24,50 +24,61 @@
     <div class="card-header"><span class="card-title">Stored in your browser</span></div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Item</th><th>Key</th><th>Purpose</th></tr></thead>
+        <thead><tr><th>Item</th><th>Where</th><th>Purpose</th></tr></thead>
         <tbody>
-          <tr><td>Theme choice</td><td><code>ahq-theme</code></td><td>Remember dark or light mode</td></tr>
-          <tr><td>Sidebar state</td><td>sidebar flag</td><td>Remember collapsed navigation</td></tr>
+          <tr><td><code>ahq_session</code></td><td>Cookie (HttpOnly, SameSite=Lax, 7 days)</td><td>Keeps you signed in; never holds your password</td></tr>
+          <tr><td><code>ahq-theme</code></td><td>localStorage</td><td>Dark or light mode</td></tr>
+          <tr><td>Sidebar state</td><td>localStorage</td><td>Collapsed navigation</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="text-muted" style="font-size:11px;margin-top:10px">No cookies. No login or account, so nothing identifies you to the software.</p>
+    <p class="text-muted" style="font-size:11px;margin-top:10px">The account is stored hashed (PBKDF2) in <code>runtime/auth.json</code>. localStorage never leaves your browser.</p>
   </div>
 
   <div class="card">
     <div class="card-header"><span class="card-title">Stored on your machine</span></div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Data</th><th>Where</th></tr></thead>
+        <thead><tr><th>Data</th><th>Retention</th></tr></thead>
         <tbody>
-          <tr><td>Agent reports</td><td>Filesystem (<code>reports/</code>)</td></tr>
-          <tr><td>Indicators of compromise</td><td>MySQL <code>iocs</code></td></tr>
-          <tr><td>Knowledge base</td><td>MySQL <code>documents</code></td></tr>
-          <tr><td>Threat actor profiles</td><td>MySQL <code>threat_actors</code></td></tr>
-          <tr><td>Case files</td><td>MySQL <code>cases</code>, <code>case_items</code></td></tr>
-          <tr><td>Geolocation cache</td><td>MySQL <code>ip_geo</code></td></tr>
+          <tr><td>Reports, replay reports (<code>reports/</code>)</td><td>Until you delete them</td></tr>
+          <tr><td>Fixtures (<code>reports/fixtures/</code>)</td><td>Newest 30 per agent</td></tr>
+          <tr><td>Evidence captures (<code>reports/evidence/</code>)</td><td>Kept, read-only, custody chain</td></tr>
+          <tr><td>Event log, agent logs (<code>reports/events/</code>, <code>reports/logs/</code>)</td><td>Rotated at 10 MB, one previous file kept</td></tr>
+          <tr><td>MySQL: <code>documents</code>, <code>threat_actors</code>, <code>iocs</code>, <code>cases</code>, <code>ip_geo</code>, <code>evidence_runs</code>, <code>attack_mappings</code>, <code>metrics_snapshots</code></td><td>Until you delete rows</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="text-muted" style="font-size:11px;margin-top:10px">Retention is under your control; data lives until you delete it.</p>
+    <p class="text-muted" style="font-size:11px;margin-top:10px"><code>reports/</code>, <code>lab/</code>, <code>.env</code> files and the local parts of <code>runtime/</code> are excluded from git.</p>
   </div>
 </div>
 
 <div class="card mt-3" style="max-width:900px">
-  <div class="card-header"><span class="card-title">What leaves your machine</span></div>
+  <div class="card-header"><span class="card-title">What this panel sends out</span></div>
   <p style="font-size:12px;color:var(--text-2);line-height:1.7">
-    The Control Panel makes <b style="color:var(--text)">no external asset requests</b>: all
-    libraries are vendored under <code>static/vendor/</code>, the font is self-hosted, and the
-    map is fully offline. The one outbound path is under your control:
+    Pages load nothing external: libraries are vendored under <code>static/vendor/</code>, the font is
+    self-hosted, the map is offline, and the browser's Content Security Policy is <code>'self'</code> only.
+    The panel's server makes two outbound requests:
   </p>
   <ul style="padding-left:18px;line-height:1.8;color:var(--text-2);font-size:12px;margin-top:8px">
-    <li><b style="color:var(--text)">Optional alert webhook.</b> If you configure an alert webhook URL in
-      Settings (for example a Slack incoming webhook), the platform POSTs alerts to the URL you chose. Off unless you set it.</li>
+    <li><b style="color:var(--text)">Market correlation view.</b> Opening it asks Yahoo Finance for daily prices of the tickers shown (ticker symbols only).</li>
+    <li><b style="color:var(--text)">Alert webhook, off by default.</b> If you set a webhook URL in Settings, alerts are POSTed to that URL.</li>
   </ul>
+</div>
+
+<div class="card mt-3" style="max-width:900px">
+  <div class="card-header"><span class="card-title">Personal data of other people</span></div>
+  <p style="font-size:12px;color:var(--text-2);line-height:1.7">
+    The agents store data about people who are not you: ransomware victims, breach records and OSINT
+    results about the targets you choose. Passwords of leaked <code>email:password</code> pairs are
+    <b style="color:var(--text)">masked</b> (<code>alice@example.com:****</code>) in fixtures, model input, reports,
+    logs and the database. Only the evidence capture keeps the text exactly as collected, because its
+    hashes and timestamp depend on it. As the operator you need a lawful basis for this data, should limit
+    it to its purpose, and should delete it when that ends.
+  </p>
   <p class="text-muted" style="font-size:11px;margin-top:10px">
-    The intelligence agents (OSINT, recon, dark web, news and market intel) reach out to external
-    sources by design; that activity is separate from the Control Panel. Agent-10 also sends the
-    SHA-256 of each run's evidence manifest (only the hash) to FreeTSA for an RFC 3161 timestamp. Full text: <code>PRIVACY.md</code> in the repository.
+    Agent-10 sends only the SHA-256 of each run's evidence manifest to FreeTSA for an RFC 3161 timestamp.
+    Full text, per-agent outbound table and every external host: <code>PRIVACY.md</code> in the repository. Not legal advice.
   </p>
 </div>
 {% endblock %}

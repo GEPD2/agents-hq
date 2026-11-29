@@ -15,6 +15,8 @@ import html
 import re
 import urllib.parse
 
+from redact import mask_item
+
 NAME_FIELDS = ("victim", "entity", "group")
 MAX_NAME = 160
 _URL = re.compile(r"\bhttps?://\S+|\bwww\.\S+", re.I)
@@ -58,8 +60,8 @@ def _replace(text, old: str, new: str) -> str:
 
 
 def normalize_item(item: dict) -> dict:
-    """A cleaned copy of `item`."""
-    out = dict(item)
+    """A cleaned copy of `item` (passwords of email:password pairs masked, tools/redact.py)."""
+    out = mask_item(item)
     source = str(item.get("url") or "")
     for field in ("website", "domain"):
         if field in out and out[field]:

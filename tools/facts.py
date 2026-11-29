@@ -82,13 +82,34 @@ def facts_markdown(group: str, f: dict) -> str:
     return "## Platform facts (from collected items)\n\n" + "\n".join(rows)
 
 
-CHECKED: set[str] = set()      # terms looked up in this run (platform block + earlier model lookups), lower case
+CHECKED: set[str] = set()      # term_key of every term looked up in this run (platform block + model lookups)
 UNREACHABLE = False            # the platform lookup of this run found the database unreachable
+GUARDED = 0                    # model lookups this run that brought no new term (lab result-020: 9 of them)
+WRITE_AFTER, CLOSE_AFTER = 2, 3
+WRITE_NOW = ("Every name of this run is already checked. Do not call rag_lookup again: call file_write now with "
+             "the full Markdown report (Executive Summary, Key Findings, Platform Recommendations), then FINAL.")
+CLOSED = "[RAG_LOOKUP] closed for this run: every name is checked. " + WRITE_NOW
 
 
-def _item_text(items: list[dict]) -> str:
-    return " ".join(f"{i.get('title', '')} {i.get('summary', '')} {i.get('group', '')} {i.get('victim', '')} "
-                    f"{i.get('entity', '')} {i.get('ticker', '')}" for i in items).lower()
+def term_key(term: str) -> str:
+    """One spelling for a name, the shared one (report_builder._name_seq: case, punctuation and company
+    suffixes ignored), so "J M SMUCKER Co." and "J M Smucker Co (SJM)" are the same lookup."""
+    import report_builder as rb
+    return " ".join(rb._name_seq(term)) or str(term or "").strip().lower()
+
+
+def in_run(term: str, items: list[dict]) -> bool:
+    """The term names one of this run's items: the shared matcher (report_builder.item_mentioned), or its key
+    as a whole-word sequence of the items' text (CVE ids, groups, tickers). Never a raw substring test
+    (lab result-020: the trailing dot of "J M SMUCKER Co." made a HIGH filer "not part of this run")."""
+    import report_builder as rb
+    if any(rb.item_mentioned(term, it) for it in items):
+        return True
+    key = term_key(term)
+    words = " " + " ".join(rb._name_seq(" ".join(
+        f"{i.get('title', '')} {i.get('summary', '')} {i.get('group', '')} {i.get('victim', '')} "
+        f"{i.get('entity', '')} {i.get('ticker', '')}" for i in items))) + " "
+    return bool(key) and f" {key} " in words
 
 
 _QUERY_KEYS = ("query", "queries", "names", "name", "terms", "term", "q", "keywords", "entities")
@@ -108,16 +129,23 @@ def lookup_query(params: dict):
 
 def guarded_lookup(terms: list[str], items: list[dict], lookup) -> str:
     """rag_lookup for the model. `lookup(list_of_terms) -> str` runs only for terms that are part of this run's
-    items and not yet checked; the rest get a short answer, so a repeat adds no new context."""
-    text = _item_text(items)
+    items and not yet checked; the rest get a short answer, so a repeat adds no new context. A lookup that
+    brings nothing new counts against the loop: from the WRITE_AFTER-th the answer says to write the report,
+    from the CLOSE_AFTER-th rag_lookup is closed for the run (lab result-020: the guard saved database calls
+    but the model still spent all 12 iterations asking)."""
+    global GUARDED
+    if GUARDED >= CLOSE_AFTER:
+        GUARDED += 1
+        return CLOSED
     done, outside, new = [], [], []
     for t in terms:
-        k = t.strip().lower()
-        if not k:
+        t = str(t or "").strip()
+        if not t:
             continue
+        k = term_key(t)
         if k in CHECKED:
             done.append(t)
-        elif items and k not in text:
+        elif items and not in_run(t, items):
             outside.append(t)
         else:
             new.append(t)
@@ -129,8 +157,12 @@ def guarded_lookup(terms: list[str], items: list[dict], lookup) -> str:
     if new and UNREACHABLE:
         parts.append(f"knowledge base unreachable this run, not looked up: {', '.join(new)}")
     elif new:
-        CHECKED.update(t.strip().lower() for t in new)
+        CHECKED.update(term_key(t) for t in new)
         parts.append(lookup(new))
+    if not new or UNREACHABLE:
+        GUARDED += 1
+        if GUARDED >= WRITE_AFTER:
+            parts.append(WRITE_NOW)
     return "\n".join(parts) if parts else "[RAG_LOOKUP] no term given"
 
 
@@ -142,9 +174,9 @@ def knowledge_block(items: list[dict], agent: str = "platform") -> str:
     """The knowledge-base lookup for lookup_terms(items), ready to put under the items in the first message.
     Empty when there is nothing to look up. When the database cannot be reached the block says so and an error
     event is logged (lab result-020: a VPN blocked the database and every run went on silently without it)."""
-    global UNREACHABLE
+    global UNREACHABLE, GUARDED
     CHECKED.clear()
-    UNREACHABLE = False
+    UNREACHABLE, GUARDED = False, 0
     terms = lookup_terms(items)
     if not terms:
         return ""
@@ -162,6 +194,6 @@ def knowledge_block(items: list[dict], agent: str = "platform") -> str:
         except Exception:
             pass
         return UNREACHABLE_NOTE
-    CHECKED.update(t.lower() for t in terms)
+    CHECKED.update(term_key(t) for t in terms)
     return ("Knowledge base, already checked by the platform for every group, victim, filer and CVE above "
             "(earlier notes are dated and are not today's items):\n" + text.split("\n", 1)[-1])

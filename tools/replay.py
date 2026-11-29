@@ -37,6 +37,8 @@ def save_fixture(agent_id: str, items: list[dict], meta: dict | None = None) -> 
         FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         path = FIXTURE_DIR / f"agent{agent_id}_{stamp}.json"
+        from redact import mask_item
+        items = [mask_item(i) if isinstance(i, dict) else i for i in items]   # evidence keeps the raw copy
         path.write_text(json.dumps({"agent": agent_id, "created_utc": stamp, "meta": meta or {}, "items": items},
                                    ensure_ascii=False, default=str, indent=1), encoding="utf-8")
         old = sorted(FIXTURE_DIR.glob(f"agent{agent_id}_*.json"))
